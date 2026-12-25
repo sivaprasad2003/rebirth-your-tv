@@ -24,7 +24,7 @@
     <string name="date_format">EEEE  d MMMM</string>
     <!-- Date next to the clock on Home; a locale can split it over two lines with \n. -->
     <string name="date_format_home" translatable="false">@string/date_format</string>
-    <string name="weather_info" translatable="false">Chennai 29°C · Cloudy</string>
+    <string name="weather_info" translatable="false"></string>
     <string name="shamsi_month_farvardin">Farvardin</string>
     <string name="shamsi_month_ordibehesht">Ordibehesht</string>
     <string name="shamsi_month_khordad">Khordad</string>
@@ -46,7 +46,7 @@
     <string name="vpn">VPN</string>
     <string name="vpn_off">VPN off</string>
     <string name="home_settings">Choose default home</string>
-    <string name="home_settings_help">Select your original home to stop using CleanYourTV as Home, or CleanYourTV to switch back. The original launcher must be enabled and your TV must provide a home picker; use the restore script first if it was disabled.</string>
+    <string name="home_settings_help">Select your original home to stop using RebirthYourTV as Home, or RebirthYourTV to switch back. The original launcher must be enabled and your TV must provide a home picker; use the restore script first if it was disabled.</string>
     <string name="launcher_settings">Launcher settings</string>
     <string name="columns_label">Apps per row</string>
     <string name="rows_below_dock_label">Rows below dock</string>
@@ -160,7 +160,6 @@
     </plurals>
     <!-- The greeting, then greeting_name: "Good morning, Mr. Trịnh". -->
     <string name="greeting_with_name">%1$s, %2$s</string>
-33
     <!-- Race-weekend panel (RaceWeekend). -->
     <string name="race_kicker">Round %1$d · %2$s · %3$s</string>
     <string name="race_kicker_no_place">Round %1$d · %2$s</string>
@@ -194,6 +193,8 @@
     <string name="screensaver_off">Off</string>
     <string name="screensaver_minutes">%1$d minutes</string>
     <string name="remap_buttons_label">Remote button shortcuts</string>
+    <string name="remap_youtube_label">YouTube button</string>
+    <string name="remap_youtube_format">YouTube button: %1$s</string>
     <string name="remap_netflix_label">Netflix button</string>
     <string name="remap_netflix_format">Netflix button: %1$s</string>
     <string name="remap_prime_label">Prime Video button</string>
@@ -207,4 +208,29 @@
     <string name="remap_default">(Default)</string>
     <string name="remap_none">(Disabled)</string>
     <string name="remap_applied">%1$s remapped to %2$s</string>
+    <string name="wallpaper_asset">Bundled (assets/)</string>
+    <string name="wallpaper_custom">Custom (TV picture)</string>
+    <string name="wallpaper_browse_tv">Browse TV &amp; USB folders</string>
+    <string name="wallpaper_pick_app">Choose with File Manager / Photos</string>
+    <string name="wallpaper_pick_title">Choose wallpaper picture</string>
+    <string name="wallpaper_no_images">No pictures found in Pictures, Downloads, or USB storage</string>
+    <string name="wallpaper_load_failed">Could not load that picture as wallpaper</string>
+    <string name="wallpaper_permission_denied">Storage permission denied — try File Manager / Photos instead</string>
+    <string name="uninstall_system_app">System apps can\'t be uninstalled — disable in TV Settings</string>
+    <string name="key_helpers_state">Remote key helper: %1$s</string>
+    <string name="key_helpers_active">Active</string>
+    <string name="key_helpers_off">Off (tap to enable)</string>
+    <string name="key_helpers_enabled">Remote key helpers enabled</string>
+    <string name="key_helpers_open_settings">Turn on Home/Input helper under Accessibility</string>
+    <string name="key_helpers_hint">Required for global YouTube, Netflix, Inputs and Recent apps remote keys outside Home.</string>
+    <string name="screen_blanker_hint">Hold Back on Home or open Quick Settings → Screen off to blank display while audio plays.</string>
+    <string name="quick_screen_off">Screen off (Audio only)</string>
+    <string name="touch_done">Done</string>
+    <string name="touch_close">Close</string>
+    <string name="touch_back">Back</string>
+    <string name="touch_pick_tile_hint">Tap a tile to move or reorder</string>
+    <string name="touch_move_tile_hint">Tap target slot or arrows · Done to save</string>
+    <string name="touch_dock_slot_hint">Tap a dock slot</string>
+    <string name="touch_dock_app_hint">Tap any app for the selected dock slot</string>
+    <string name="touch_recents_hint">Tap an app to switch · Tap Clear All to free RAM</string>
 </resources>

@@ -87,9 +87,11 @@ import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.lang.ref.WeakReference;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.time.LocalDate;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import org.json.JSONObject;
 import java.util.ArrayList;
@@ -108,6 +110,9 @@ import java.util.Set;
 public class MainActivity extends Activity implements AppAdapter.TileListener {
 
     private static final int LAUNCHER_SETTINGS_REQUEST = 42;
+    private static final int WIFI_LOCATION_REQUEST = 43;
+    private static final String PERM_PREFS = "tvhome_perm";
+    private static final String KEY_ASKED_WIFI_LOCATION = "asked_wifi_loc";
     /** Sent by QuickSettingsActivity: open Launcher settings from here so Home rebuilds when they close. */
     static final String ACTION_LAUNCHER_SETTINGS = "com.gathin.tvhome.action.LAUNCHER_SETTINGS";
     /** The system input switcher, forwarded here by InputsRequestActivity while handle_view_inputs is on. */
@@ -137,9 +142,17 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
     private boolean turboMotion;
     private boolean oledMode;
     private boolean screenBlanker;
+    private boolean backBlankerLongPress;
     private boolean doubleHomeSaver = true;
     private long lastHomePressTime = 0;
-    private static final long DOUBLE_PRESS_INTERVAL_MS = 750L;
+    private static final long DOUBLE_PRESS_INTERVAL_MS = 350L;
+    private int recentAppsTrigger;
+    private int panelOpacity = 75;
+    private boolean touchControls;
+    private View btnRecents;
+    private LinearLayout touchReorderBar;
+    private TextView touchBarHint;
+    private LinearLayout touchArrowsGroup;
     private String inputAction;
     private String inputUriScheme;
     private String sourcePanelService;
@@ -231,8 +244,28 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
     private int[] settingsKeycodes = new int[0];
     private boolean settingsKeyPanel;
     private Map<Integer, String> appKeys = Collections.emptyMap();
+    private Map<Integer, String> appScancodes = Collections.emptyMap();
+    private Map<Integer, String> holdAppKeys = Collections.emptyMap();
+    private Map<Integer, String> holdAppScancodes = Collections.emptyMap();
     private TextView weatherText;
     private BroadcastReceiver weatherReceiver;
+    private boolean weatherReceiverRegistered;
+    private BroadcastReceiver screenOnReceiver;
+    private boolean screenOnReceiverRegistered;
+    private volatile boolean weatherPendingPowerOnRefresh;
+    private final java.util.concurrent.atomic.AtomicBoolean weatherFetchInFlight = new java.util.concurrent.atomic.AtomicBoolean(false);
+    private static final long WEATHER_REFRESH_MS = 60L * 60L * 1000L;
+    private boolean packageReceiverRegistered;
+    private boolean wifiReceiverRegistered;
+    private boolean timeReceiverRegistered;
+    private boolean networkCallbacksRegistered;
+    private volatile WifiInfo latestWifiInfo;
+    private ViewTreeObserver.OnGlobalFocusChangeListener globalFocusListener;
+    private static final ExecutorService WEATHER_EXECUTOR = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "weather");
+        t.setDaemon(true);
+        return t;
+    });
     /** Calmer motion for weak GPUs (config.xml, reduced_motion): stiff spring, short fades, no replay. */
     private boolean reducedMotion;
     /** config.xml dock_row: the first row is a separate dock (band, parked low, top shelf) rather than plain grid. */
@@ -299,23 +332,74 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
     private RecyclerView.OnScrollListener pendingFocusScroll;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
-    /** Refreshes the network pill when the connection changes: at boot Wi-Fi often connects after Home is shown. */
-    private final ConnectivityManager.NetworkCallback networkCallback = new ConnectivityManager.NetworkCallback() {
+    /** Refreshes the network pill when the connection or SSID changes: at boot Wi-Fi often associates after Home is shown. */
+    private final ConnectivityManager.NetworkCallback networkCallback = createNetworkCallback();
+    private final BroadcastReceiver wifiReceiver = new BroadcastReceiver() {
         @Override
-        public void onAvailable(@NonNull Network network) {
-            handler.post(() -> {
-                updateWifiLabel();
-                if (weatherText != null && weatherText.getVisibility() == View.VISIBLE) {
-                    fetchLiveWeather();
-                }
-            });
-        }
-
-        @Override
-        public void onLost(@NonNull Network network) {
+        public void onReceive(Context context, Intent intent) {
             handler.post(MainActivity.this::updateWifiLabel);
         }
     };
+
+    private ConnectivityManager.NetworkCallback createNetworkCallback() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            return new ConnectivityManager.NetworkCallback(ConnectivityManager.NetworkCallback.FLAG_INCLUDE_LOCATION_INFO) {
+                @Override
+                public void onAvailable(@NonNull Network network) {
+                    handler.post(() -> {
+                        updateWifiLabel();
+                        fetchLiveWeather(false);
+                    });
+                }
+
+                @Override
+                public void onCapabilitiesChanged(@NonNull Network network, @NonNull NetworkCapabilities caps) {
+                    Object info = caps.getTransportInfo();
+                    if (info instanceof WifiInfo) {
+                        latestWifiInfo = (WifiInfo) info;
+                    }
+                    handleNetworkCapabilities(caps);
+                }
+
+                @Override
+                public void onLost(@NonNull Network network) {
+                    latestWifiInfo = null;
+                    handler.post(MainActivity.this::updateWifiLabel);
+                }
+            };
+        }
+        return new ConnectivityManager.NetworkCallback() {
+            @Override
+            public void onAvailable(@NonNull Network network) {
+                handler.post(() -> {
+                    updateWifiLabel();
+                    fetchLiveWeather(false);
+                });
+            }
+
+            @Override
+            public void onCapabilitiesChanged(@NonNull Network network, @NonNull NetworkCapabilities caps) {
+                handleNetworkCapabilities(caps);
+            }
+
+            @Override
+            public void onLost(@NonNull Network network) {
+                handler.post(MainActivity.this::updateWifiLabel);
+            }
+        };
+    }
+
+    private void handleNetworkCapabilities(NetworkCapabilities caps) {
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) {
+            final boolean validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+            handler.post(() -> {
+                updateWifiLabel();
+                if (validated) fetchLiveWeather(false);
+            });
+        }
+    }
     /** Shows the Inputs pill once the TV registers an input: at boot HDMI inputs can appear after Home is shown. */
     private final TvInputManager.TvInputCallback inputCallback = new TvInputManager.TvInputCallback() {
         @Override
@@ -371,6 +455,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
             if (festive) updateWifiLabel();
             sky.update();
             wallpaperPlayer.update();
+            fetchLiveWeather(false);
             handler.postDelayed(this, MINUTE_MS);
         }
     };
@@ -379,6 +464,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
+        touchControls = getResources().getBoolean(R.bool.touch_controls);
         density = getResources().getDisplayMetrics().density;
         // config.xml, overlaid by config.json from a pushed theme (see Config and tools/theme.sh).
         Config cfg = Config.load(this);
@@ -390,7 +476,11 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         applyViewInputsHandler(cfg.handleViewInputs);
         settingsKeycodes = cfg.settingsKeycodes;
         settingsKeyPanel = cfg.settingsKeyPanel;
+        recentAppsTrigger = cfg.recentAppsTrigger;
         appKeys = RemoteKeys.parseAppKeys(cfg.appKeys);
+        appScancodes = RemoteKeys.parseAppScancodes(cfg.appKeys);
+        holdAppKeys = RemoteKeys.parseHoldAppKeys(cfg.appKeys);
+        holdAppScancodes = RemoteKeys.parseHoldAppScancodes(cfg.appKeys);
         COLUMNS = cfg.columns;
         animations = cfg.animations;
         advancedEffects = cfg.animations && cfg.advancedEffects;
@@ -408,6 +498,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         tileMenuEnabled = cfg.tileMenu;
         turboMotion = cfg.turboMotion;
         oledMode = cfg.oledMode;
+        panelOpacity = cfg.panelOpacity;
         screenBlanker = cfg.screenBlanker;
         doubleHomeSaver = cfg.doubleHomeSaver;
         Config.applyClockStyle(findViewById(R.id.clock), cfg.clockStyle);
@@ -419,29 +510,38 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         coocaaSources = cfg.coocaaSources;
 
         root = findViewById(R.id.root);
-        root.setBackgroundColor(oledMode ? 0xFF000000 : cfg.backgroundColor);
-        if (oledMode && sky != null) sky.setVisibility(View.GONE);
+        sky = findViewById(R.id.sky);
+        if (oledMode) {
+            root.setBackgroundColor(0xFF000000);
+            sky.setVisibility(View.GONE);
+            sky.setIntensity(0);
+        } else {
+            root.setBackgroundColor(cfg.backgroundColor);
+            sky.setIntensity(cfg.skyIntensity);
+        }
         // root fills the window with an opaque colour (Config keeps background_color opaque), so the window's own
         // black under it is a second full-screen fill on every frame for nothing. The starting window still uses
         // the theme's background, so launch looks the same.
         getWindow().setBackgroundDrawable(null);
         wallpaperPlayer = new WallpaperPlayer(this, root, cfg);
         updateAdaptiveWallpaperTone();
-        if (!Environment.MEDIA_MOUNTED.equals(Environment.getExternalStorageState())) {
+        if (!oledMode && TextUtils.isEmpty(cfg.wallpaperAsset)
+                && !Environment.MEDIA_MOUNTED.equals(Environment.getExternalStorageState())) {
             handler.postDelayed(() -> {
                 if (!isFinishing() && !isDestroyed()
                         && Environment.MEDIA_MOUNTED.equals(Environment.getExternalStorageState())) {
-                    if (wallpaperPlayer != null && !wallpaperPlayer.hasWallpaper()) {
+                    if (wallpaperPlayer != null) {
                         Config newCfg = Config.load(this);
-                        if (newCfg.wallpaperEnabled && !newCfg.wallpapers.isEmpty()) {
+                        if (newCfg.wallpaperEnabled
+                                && (!TextUtils.isEmpty(newCfg.wallpaperAsset) || !newCfg.wallpapers.isEmpty())) {
                             wallpaperPlayer.reload(newCfg);
+                            wallpaperPlayer.start();
+                            updateAdaptiveWallpaperTone();
                         }
                     }
                 }
             }, 3000);
         }
-        sky = findViewById(R.id.sky);
-        sky.setIntensity(cfg.skyIntensity);
         glass = findViewById(R.id.glass);
         if (festive) glass.setAccent(festival.accentColor());
         ambient = findViewById(R.id.ambient);
@@ -485,17 +585,32 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         btnWifi = findViewById(R.id.btnWifi);
         shamsiDate = findViewById(R.id.shamsiDate);
         weatherText = findViewById(R.id.weatherText);
+        weatherPendingPowerOnRefresh = savedInstanceState == null;
         if (weatherText != null) {
             SharedPreferences weatherPrefs = getSharedPreferences("tvhome_weather", Context.MODE_PRIVATE);
             String cached = weatherPrefs.getString("weather_info", cfg.weatherInfo);
-            if (cached != null && !cached.isEmpty()) {
-                weatherText.setText(cached);
+            if (cached != null && !cached.trim().isEmpty()) {
+                weatherText.setText(cached.trim());
                 weatherText.setVisibility(View.VISIBLE);
-                fetchLiveWeather();
             } else {
                 weatherText.setVisibility(View.GONE);
             }
+            fetchLiveWeather(weatherPendingPowerOnRefresh);
         }
+        screenOnReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                weatherPendingPowerOnRefresh = true;
+                handler.post(() -> fetchLiveWeather(true));
+            }
+        };
+        IntentFilter screenOnFilter = new IntentFilter(Intent.ACTION_SCREEN_ON);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(screenOnReceiver, screenOnFilter, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            registerReceiver(screenOnReceiver, screenOnFilter);
+        }
+        screenOnReceiverRegistered = true;
         weatherReceiver = new BroadcastReceiver() {
             @Override
             public void onReceive(Context context, Intent intent) {
@@ -503,6 +618,8 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
                 if (info != null && weatherText != null) {
                     weatherText.setText(info);
                     weatherText.setVisibility(View.VISIBLE);
+                    getSharedPreferences("tvhome_weather", Context.MODE_PRIVATE)
+                            .edit().putString("weather_info", info).apply();
                 }
             }
         };
@@ -512,6 +629,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         } else {
             registerReceiver(weatherReceiver, weatherFilter);
         }
+        weatherReceiverRegistered = true;
         stats = findViewById(R.id.stats);
         raceCalendar = cfg.raceCalendar;
         racePanel = findViewById(R.id.racePanel);
@@ -629,14 +747,23 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
             grid.post(this::refitGlass);
         });
 
-        // Keep the glass glued to its tile while the grid scrolls.
+        // Keep the glass glued to its tile while the grid scrolls, and resync once scrolling settles.
         grid.addOnScrollListener(new RecyclerView.OnScrollListener() {
             @Override
             public void onScrolled(@NonNull RecyclerView rv, int dx, int dy) {
                 if (!glassShown) return;
+                glassTargetX -= dx;
                 glassTargetY -= dy;
                 glassScrollShift -= dy;
+                glass.setTranslationX(glass.getTranslationX() - dx);
                 glass.setTranslationY(glass.getTranslationY() - dy);
+            }
+
+            @Override
+            public void onScrollStateChanged(@NonNull RecyclerView rv, int newState) {
+                if (newState == RecyclerView.SCROLL_STATE_IDLE) {
+                    rv.post(MainActivity.this::refitGlass);
+                }
             }
         });
 
@@ -687,13 +814,14 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
             ((TextView) btnSettings).setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.ic_home_settings_pill, 0, 0, 0);
         }
         btnSettings.setOnClickListener(v -> {
-            if (launcherSettingsButton) startActivityForResult(
+            if (touchControls) showSettingsMenu();
+            else if (launcherSettingsButton) startActivityForResult(
                     new Intent(this, LauncherSettingsActivity.class), LAUNCHER_SETTINGS_REQUEST);
             else open(systemIntent(Settings.ACTION_SETTINGS));
         });
         btnReorder = findViewById(R.id.btnReorder);
         btnReorder.setOnClickListener(v -> toggleReorder());
-        btnReorder.setVisibility(cfg.reorderButton ? View.VISIBLE : View.GONE);
+        btnReorder.setVisibility(cfg.reorderButton || touchControls ? View.VISIBLE : View.GONE);
         if (!cfg.showNetworkPill) btnWifi.setVisibility(View.GONE);
         showInputsPill = cfg.showInputsPill;
         showBluetoothPill = cfg.showBluetoothPill;
@@ -703,7 +831,10 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
             onLibraryRequested();
             libraryFromTopBar = true;   // closing it goes back to this button, not to the pill after the last row
         });
-        btnLibraryTop.setVisibility(cfg.libraryButton && cfg.appLibrary ? View.VISIBLE : View.GONE);
+        btnLibraryTop.setVisibility((cfg.libraryButton || touchControls) && cfg.appLibrary ? View.VISIBLE : View.GONE);
+        btnRecents = findViewById(R.id.btnRecents);
+        btnRecents.setOnClickListener(v -> RemoteKeys.openRecents(this));
+        btnRecents.setVisibility(touchControls ? View.VISIBLE : View.GONE);
         iconOnlyButtons = cfg.iconOnlyButtons;
         topMenu = cfg.topMenu;
         wifiIconOnly = iconOnlyButtons && cfg.wifiLabelWidth <= 0;
@@ -771,8 +902,9 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         btnSettings.setOnKeyListener(pillKeys);
         btnReorder.setOnKeyListener(pillKeys);
         btnLibraryTop.setOnKeyListener(pillKeys);
+        btnRecents.setOnKeyListener(pillKeys);
         if (advancedEffects) {
-            for (View button : new View[]{btnInputs, btnBluetooth, btnWifi, btnReorder, btnLibraryTop, btnSettings}) {
+            for (View button : new View[]{btnInputs, btnBluetooth, btnWifi, btnReorder, btnLibraryTop, btnRecents, btnSettings}) {
                 button.setOnFocusChangeListener((view, focused) -> view.animate()
                         .scaleX(focused ? 1.04f : 1f).scaleY(focused ? 1.04f : 1f)
                         .setDuration(reducedMotion ? Motion.REDUCED_MS : 160).start());
@@ -781,13 +913,15 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         if (festive) applyFestiveSkin((TextView) btnInputs, (TextView) btnSettings);
 
         // Hide the glass when focus leaves the tiles.
-        getWindow().getDecorView().getViewTreeObserver().addOnGlobalFocusChangeListener((oldF, newF) -> {
+        globalFocusListener = (oldF, newF) -> {
             boolean onTile = newF != null && newF.getId() == R.id.card;
             if (!onTile) hideGlass();
-        });
+        };
+        getWindow().getDecorView().getViewTreeObserver().addOnGlobalFocusChangeListener(globalFocusListener);
 
         packageFilter.addAction(Intent.ACTION_PACKAGE_ADDED);
         packageFilter.addAction(Intent.ACTION_PACKAGE_REMOVED);
+        packageFilter.addAction(Intent.ACTION_PACKAGE_FULLY_REMOVED);
         packageFilter.addAction(Intent.ACTION_PACKAGE_CHANGED);
         packageFilter.addDataScheme("package");
         timeFilter.addAction(Intent.ACTION_TIMEZONE_CHANGED);
@@ -798,16 +932,31 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         } else {
             registerReceiver(packageReceiver, packageFilter);
         }
+        packageReceiverRegistered = true;
+
+        IntentFilter wifiFilter = new IntentFilter();
+        wifiFilter.addAction(WifiManager.NETWORK_STATE_CHANGED_ACTION);
+        wifiFilter.addAction(WifiManager.WIFI_STATE_CHANGED_ACTION);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(wifiReceiver, wifiFilter, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            registerReceiver(wifiReceiver, wifiFilter);
+        }
+        wifiReceiverRegistered = true;
 
         ConnectivityManager cm = getSystemService(ConnectivityManager.class);
         TvInputManager tim = (TvInputManager) getSystemService(TV_INPUT_SERVICE);
         if (tim != null) tim.registerCallback(inputCallback, handler);
         if (cm != null) {
-            cm.registerDefaultNetworkCallback(networkCallback);
-            cm.registerNetworkCallback(new NetworkRequest.Builder()
-                    .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
-                    .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-                    .build(), vpnCallback);
+            try {
+                cm.registerDefaultNetworkCallback(networkCallback);
+                cm.registerNetworkCallback(new NetworkRequest.Builder()
+                        .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
+                        .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                        .build(), vpnCallback);
+                networkCallbacksRegistered = true;
+            } catch (RuntimeException ignored) {
+            }
         }
         // Not after recreate(): the launch intent survives it and would open the settings again.
         if (savedInstanceState == null && !openLauncherSettingsIfAsked(getIntent())) openInputsIfAsked(getIntent());
@@ -876,16 +1025,10 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         if (openLauncherSettingsIfAsked(intent)) return;
         if (openInputsIfAsked(intent)) return;
         if (intent == null || !intent.hasCategory(Intent.CATEGORY_HOME)) return;
-        if (doubleHomeSaver) {
-            long now = SystemClock.uptimeMillis();
-            if (now - lastHomePressTime <= DOUBLE_PRESS_INTERVAL_MS) {
-                lastHomePressTime = 0;
-                Intent saver = new Intent(this, ClockActivity.class);
-                saver.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                startActivity(saver);
-                return;
-            }
-            lastHomePressTime = now;
+        if (stopped) {
+            lastHomePressTime = 0;
+        } else if (handleDoubleHomeSaver()) {
+            return;
         }
         grid.scrollToPosition(0);
         lastFocused = 0;
@@ -904,10 +1047,13 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         super.onStart();
         stopped = false;
         started = true;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(timeReceiver, timeFilter, Context.RECEIVER_NOT_EXPORTED);
-        } else {
-            registerReceiver(timeReceiver, timeFilter);
+        if (!timeReceiverRegistered) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(timeReceiver, timeFilter, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                registerReceiver(timeReceiver, timeFilter);
+            }
+            timeReceiverRegistered = true;
         }
         updateClockVisibility();
         tileRefresh.onStart();
@@ -946,6 +1092,16 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         }
         if (openLiveTvAfterBoot()) return;
         updateGreeting();
+        if (weatherText != null) {
+            String cachedWeather = getSharedPreferences("tvhome_weather", Context.MODE_PRIVATE)
+                    .getString("weather_info", null);
+            if (cachedWeather != null && !cachedWeather.trim().isEmpty()
+                    && !cachedWeather.trim().contentEquals(weatherText.getText())) {
+                weatherText.setText(cachedWeather.trim());
+                weatherText.setVisibility(View.VISIBLE);
+            }
+            fetchLiveWeather(false);
+        }
         updateRace();
         // The network and Inputs pills keep their state while Home is in the background, and callbacks update them
         // when the network or the inputs change, so this refresh only catches anything missed. Its binder calls
@@ -959,16 +1115,21 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
             pillsShown = true;
         }
         if (showStats) startStats();
-        sky.update();
-        if (wallpaperPlayer != null && !wallpaperPlayer.hasWallpaper()
-                && Environment.MEDIA_MOUNTED.equals(Environment.getExternalStorageState())) {
-            Config newCfg = Config.load(this);
-            if (newCfg.wallpaperEnabled && !newCfg.wallpapers.isEmpty()) {
-                wallpaperPlayer.reload(newCfg);
+        if (!oledMode) {
+            sky.update();
+            if (wallpaperPlayer != null) {
+                if (!wallpaperPlayer.hasWallpaper()
+                        && Environment.MEDIA_MOUNTED.equals(Environment.getExternalStorageState())) {
+                    Config newCfg = Config.load(this);
+                    if (newCfg.wallpaperEnabled
+                            && (!TextUtils.isEmpty(newCfg.wallpaperAsset) || !newCfg.wallpapers.isEmpty())) {
+                        wallpaperPlayer.reload(newCfg);
+                    }
+                }
+                wallpaperPlayer.start();
+                updateAdaptiveWallpaperTone();
             }
         }
-        wallpaperPlayer.start();
-        updateAdaptiveWallpaperTone();
         handler.postDelayed(minuteTick, MINUTE_MS);
         if (festive && diya != null) {
             diya.start();
@@ -1009,6 +1170,20 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         toggleReorder();
     }
 
+    private boolean handleDoubleHomeSaver() {
+        if (!doubleHomeSaver) return false;
+        long now = SystemClock.uptimeMillis();
+        if (lastHomePressTime > 0 && now - lastHomePressTime <= DOUBLE_PRESS_INTERVAL_MS) {
+            lastHomePressTime = 0;
+            Intent saver = new Intent(this, ClockActivity.class);
+            saver.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(saver);
+            return true;
+        }
+        lastHomePressTime = now;
+        return false;
+    }
+
     /** Rebuilds the tiles (and the module cards), then puts focus back where it was. */
     private void reloadApps(boolean animate) {
         reloadApps(animate, true);
@@ -1035,6 +1210,10 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         final boolean restoreFocus = appLibrary == null && (animate || grid.hasFocus());
         if (restoreFocus) {
             glassShown = false;
+            springX.cancel();
+            springY.cancel();
+            glassScrollShift = 0f;
+            glass.animate().cancel();
             glass.setAlpha(0f);
             heroShown = false;
             hero.setAlpha(0f);
@@ -1135,6 +1314,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
     @Override
     protected void onPause() {
         super.onPause();
+        lastHomePressTime = 0;
         root.removeCallbacks(showIdleClock);
         endReorder();   // Home or another app while reordering keeps the order so far
         wallpaperPlayer.stop();
@@ -1156,7 +1336,13 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
     protected void onStop() {
         super.onStop();
         started = false;
-        unregisterReceiver(timeReceiver);
+        if (timeReceiverRegistered) {
+            try {
+                unregisterReceiver(timeReceiver);
+            } catch (IllegalArgumentException ignored) {
+            }
+            timeReceiverRegistered = false;
+        }
         handler.removeCallbacks(clockCheck);
         stopped = true;
         tileRefresh.onStop();
@@ -1201,15 +1387,60 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
     @Override
     protected void onDestroy() {
         super.onDestroy();
-        unregisterReceiver(packageReceiver);
-        wallpaperPlayer.close();
-        ConnectivityManager cm = getSystemService(ConnectivityManager.class);
+        stopStats();
+        handler.removeCallbacksAndMessages(null);
+        if (globalFocusListener != null) {
+            View decor = getWindow() != null ? getWindow().getDecorView() : null;
+            if (decor != null && decor.getViewTreeObserver().isAlive()) {
+                decor.getViewTreeObserver().removeOnGlobalFocusChangeListener(globalFocusListener);
+            }
+            globalFocusListener = null;
+        }
+        if (packageReceiverRegistered) {
+            try { unregisterReceiver(packageReceiver); } catch (IllegalArgumentException ignored) {}
+            packageReceiverRegistered = false;
+        }
+        if (wifiReceiverRegistered) {
+            try { unregisterReceiver(wifiReceiver); } catch (IllegalArgumentException ignored) {}
+            wifiReceiverRegistered = false;
+        }
+        if (weatherReceiverRegistered && weatherReceiver != null) {
+            try { unregisterReceiver(weatherReceiver); } catch (IllegalArgumentException ignored) {}
+            weatherReceiverRegistered = false;
+        }
+        if (screenOnReceiverRegistered && screenOnReceiver != null) {
+            try { unregisterReceiver(screenOnReceiver); } catch (IllegalArgumentException ignored) {}
+            screenOnReceiverRegistered = false;
+        }
+        if (timeReceiverRegistered) {
+            try { unregisterReceiver(timeReceiver); } catch (IllegalArgumentException ignored) {}
+            timeReceiverRegistered = false;
+        }
+        if (wallpaperPlayer != null) wallpaperPlayer.close();
         TvInputManager tim = (TvInputManager) getSystemService(TV_INPUT_SERVICE);
         if (tim != null) tim.unregisterCallback(inputCallback);
-        if (weatherReceiver != null) unregisterReceiver(weatherReceiver);
-        if (cm != null) {
-            cm.unregisterNetworkCallback(networkCallback);
-            cm.unregisterNetworkCallback(vpnCallback);
+        if (networkCallbacksRegistered) {
+            ConnectivityManager cm = getSystemService(ConnectivityManager.class);
+            if (cm != null) {
+                try { cm.unregisterNetworkCallback(networkCallback); } catch (IllegalArgumentException ignored) {}
+                try { cm.unregisterNetworkCallback(vpnCallback); } catch (IllegalArgumentException ignored) {}
+            }
+            networkCallbacksRegistered = false;
+        }
+        heroArtCache.clear();
+        heroArtKey = null;
+        hideTouchReorderBar();
+        if (cardPrompt != null) {
+            cardPrompt.dismiss();
+            cardPrompt = null;
+        }
+        if (appLibrary != null) {
+            appLibrary.close();
+            appLibrary = null;
+        }
+        if (openPopup != null) {
+            openPopup.dismiss();
+            openPopup = null;
         }
     }
 
@@ -1252,66 +1483,49 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
      */
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
-        int recentTrigger = getSharedPreferences(Config.SETTINGS_NAME, MODE_PRIVATE)
-                .getInt("recent_apps_trigger", 0);
-        if (recentTrigger == 0 && (event.getKeyCode() == 192 || event.getKeyCode() == KeyEvent.KEYCODE_BUTTON_5)) {
+        int scan = event.getScanCode();
+        if (scan > 0 && (!appScancodes.isEmpty() || !holdAppScancodes.isEmpty())) {
+            if (RemoteKeys.handle(this, event, appScancodes.get(scan), holdAppScancodes.get(scan))) {
+                return true;
+            }
+        }
+        int keyCode = event.getKeyCode();
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN
+                || keyCode == KeyEvent.KEYCODE_VOLUME_MUTE) {
+            if (RemoteKeys.handle(this, event, appKeys.get(keyCode), holdAppKeys.get(keyCode))) return true;
+            return super.dispatchKeyEvent(event);
+        }
+        if (RemoteKeys.handleRecentTrigger(this, event, recentAppsTrigger)) return true;
+        if (keyCode == KeyEvent.KEYCODE_HOME || keyCode == KeyEvent.KEYCODE_ALL_APPS) {
             if (event.getAction() == KeyEvent.ACTION_DOWN) {
-                startActivity(new Intent(this, RecentsActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-            }
-            return true;
-        }
-        if (recentTrigger == 2 && (event.getKeyCode() == KeyEvent.KEYCODE_TV || event.getKeyCode() == 170)) {
-            if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) {
-                startActivity(new Intent(this, RecentsActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-            }
-            return true;
-        }
-        if (recentTrigger == 3 && event.getKeyCode() == KeyEvent.KEYCODE_MENU) {
-            if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) {
-                startActivity(new Intent(this, RecentsActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-            }
-            return true;
-        }
-        if (recentTrigger == 4 && event.getKeyCode() == KeyEvent.KEYCODE_GUIDE) {
-            if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) {
-                startActivity(new Intent(this, RecentsActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-            }
-            return true;
-        }
-        if (event.getKeyCode() == KeyEvent.KEYCODE_HOME || event.getKeyCode() == KeyEvent.KEYCODE_ALL_APPS) {
-            if (event.getAction() == KeyEvent.ACTION_DOWN) {
-                if (recentTrigger == 1 && (event.isLongPress() || (event.getFlags() & KeyEvent.FLAG_LONG_PRESS) != 0)) {
-                    Intent recents = new Intent(this, RecentsActivity.class);
-                    recents.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                    try {
-                        startActivity(recents);
-                    } catch (Exception ignored) {}
+                if (recentAppsTrigger == 1 && (event.isLongPress() || (event.getFlags() & KeyEvent.FLAG_LONG_PRESS) != 0)) {
+                    RemoteKeys.openRecents(this);
                     return true;
                 }
                 event.startTracking();
             } else if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) {
-                if (doubleHomeSaver) {
-                    long now = SystemClock.uptimeMillis();
-                    if (now - lastHomePressTime <= DOUBLE_PRESS_INTERVAL_MS) {
-                        lastHomePressTime = 0;
-                        Intent saver = new Intent(this, ClockActivity.class);
-                        saver.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                        startActivity(saver);
-                        return true;
-                    }
-                    lastHomePressTime = now;
+                if (handleDoubleHomeSaver()) return true;
+            }
+        }
+        if (screenBlanker && !reordering && openPopup == null && cardPrompt == null
+                && appLibrary == null && keyCode == KeyEvent.KEYCODE_BACK) {
+            if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                if (event.getRepeatCount() == 0) {
+                    backBlankerLongPress = false;
+                    event.startTracking();
+                } else if (!backBlankerLongPress && (event.isLongPress()
+                        || event.getEventTime() - event.getDownTime() >= RemoteKeys.HOLD_MS)) {
+                    backBlankerLongPress = true;
+                    startActivity(new Intent(this, BlankActivity.class));
+                    return true;
                 }
+            } else if (event.getAction() == KeyEvent.ACTION_UP && backBlankerLongPress) {
+                backBlankerLongPress = false;
+                return true;
             }
         }
         if (handleSettingsKey(event)) return true;
-        String appTarget = appKeys.get(event.getKeyCode());
-        if (appTarget != null) {
-            if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) {
-                Intent launch = getPackageManager().getLaunchIntentForPackage(appTarget);
-                if (launch != null) open(launch);
-            }
-            return true;
-        }
+        if (RemoteKeys.handle(this, event, appKeys.get(keyCode), holdAppKeys.get(keyCode))) return true;
         if (tileMenuEnabled && !reordering && openPopup == null && cardPrompt == null
                 && event.getKeyCode() == KeyEvent.KEYCODE_MENU) {
             int position = focusedTilePosition();
@@ -1400,6 +1614,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         orderAtStart = adapter.movableKeys();
         glass.setAccent(REORDER_ACCENT);
         btnReorder.setActivated(true);
+        if (touchControls) showTouchReorderBar();
         return true;
     }
 
@@ -1410,6 +1625,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         dockEditing = true;
         dockEditSlot = -1;
         focusTile(0);
+        updateTouchReorderBar();
         Toast.makeText(this, R.string.dock_edit_hint, Toast.LENGTH_LONG).show();
     }
 
@@ -1433,6 +1649,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
                     dockEditSlot = -1;
                     dimOthers();
                     focusTile(slot);
+                    updateTouchReorderBar();
                 } else {
                     endReorder();
                 }
@@ -1454,6 +1671,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
                         dockEditSlot = pos;
                         dimOthers();
                         focusTile(Math.min(COLUMNS, n - 1));
+                        updateTouchReorderBar();
                         Toast.makeText(this, R.string.dock_edit_pick_app, Toast.LENGTH_LONG).show();
                     }
                 } else if (pos < n) {
@@ -1481,10 +1699,12 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
             dockEditSlot = pos;
             dimOthers();
             focusTile(Math.min(COLUMNS, n - 1));
+            updateTouchReorderBar();
             Toast.makeText(this, R.string.dock_edit_pick_app, Toast.LENGTH_LONG).show();
         } else {
             dockEditAppKey = key;
             focusTile(0);
+            updateTouchReorderBar();
             Toast.makeText(this, R.string.dock_edit_pick_place, Toast.LENGTH_LONG).show();
         }
     }
@@ -1508,12 +1728,143 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         if (pos >= adapter.movableCount()) return;   // the "Default home" tile stays put
         movingKey = adapter.keyAt(pos);
         dimOthers();
+        updateTouchReorderBar();
     }
 
     /** Puts the carried tile down where it is; the mode stays on. */
     private void drop() {
         movingKey = null;
         dimOthers();
+        updateTouchReorderBar();
+    }
+
+    @Override
+    public boolean onTileClick(int position, View card) {
+        if (!reordering) return false;
+        int n = adapter.movableCount();
+        if (position < 0 || position >= n) return true;
+        if (dockEditing) {
+            if (dockEditAppKey != null) {
+                if (position < Math.min(COLUMNS, n)) {
+                    int from = adapter.positionOf(dockEditAppKey);
+                    if (from >= 0) swapIntoDock(position, from);
+                    else endReorder();
+                }
+            } else if (dockEditSlot < 0) {
+                if (position < Math.min(COLUMNS, n)) {
+                    dockEditSlot = position;
+                    dimOthers();
+                    focusTile(Math.min(COLUMNS, n - 1));
+                    updateTouchReorderBar();
+                }
+            } else {
+                swapIntoDock(dockEditSlot, position);
+            }
+            return true;
+        }
+        if (movingKey == null) {
+            pickUp(position);
+            focusTile(position);
+            return true;
+        }
+        int from = adapter.positionOf(movingKey);
+        if (from < 0 || position == from) {
+            drop();
+            return true;
+        }
+        final String key = movingKey;
+        keepScroll(() -> adapter.move(from, position));
+        if (position < COLUMNS) dockInSession.add(key);
+        else dockInSession.remove(key);
+        drop();
+        refocusAfterLayout(position);
+        return true;
+    }
+
+    private void showTouchReorderBar() {
+        if (!touchControls) return;
+        if (touchReorderBar == null) {
+            touchReorderBar = new LinearLayout(this);
+            touchReorderBar.setOrientation(LinearLayout.HORIZONTAL);
+            touchReorderBar.setGravity(Gravity.CENTER_VERTICAL);
+            touchReorderBar.setBackgroundResource(R.drawable.glass_panel);
+            touchReorderBar.setElevation(12 * density);
+            int padH = Math.round(14 * density), padV = Math.round(8 * density);
+            touchReorderBar.setPadding(padH, padV, padH, padV);
+
+            touchBarHint = new TextView(this);
+            touchBarHint.setTextColor(0xFFFFFFFF);
+            touchBarHint.setTextSize(14f);
+            touchBarHint.setTypeface(UiFont.get(this, R.string.font_medium));
+            LinearLayout.LayoutParams hp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            hp.setMarginEnd(Math.round(12 * density));
+            touchReorderBar.addView(touchBarHint, hp);
+
+            touchArrowsGroup = new LinearLayout(this);
+            touchArrowsGroup.setOrientation(LinearLayout.HORIZONTAL);
+            touchArrowsGroup.setGravity(Gravity.CENTER_VERTICAL);
+            addTouchBarButton(touchArrowsGroup, "◀", () -> moveBy(KeyEvent.KEYCODE_DPAD_LEFT));
+            addTouchBarButton(touchArrowsGroup, "▲", () -> moveBy(KeyEvent.KEYCODE_DPAD_UP));
+            addTouchBarButton(touchArrowsGroup, "▼", () -> moveBy(KeyEvent.KEYCODE_DPAD_DOWN));
+            addTouchBarButton(touchArrowsGroup, "▶", () -> moveBy(KeyEvent.KEYCODE_DPAD_RIGHT));
+            touchReorderBar.addView(touchArrowsGroup);
+
+            addTouchBarButton(touchReorderBar, getString(R.string.touch_done), this::endReorder);
+
+            FrameLayout.LayoutParams barLp = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+            barLp.topMargin = Math.round(74 * density);
+            root.addView(touchReorderBar, barLp);
+        }
+        touchReorderBar.setVisibility(View.VISIBLE);
+        updateTouchReorderBar();
+    }
+
+    private void addTouchBarButton(LinearLayout parent, String text, Runnable action) {
+        TextView btn = new TextView(this);
+        btn.setText(text);
+        btn.setTextColor(0xFFFFFFFF);
+        btn.setTextSize(13f);
+        btn.setTypeface(UiFont.get(this, R.string.font_medium));
+        btn.setBackgroundResource(R.drawable.pill_bg);
+        btn.setPadding(Math.round(12 * density), Math.round(6 * density),
+                Math.round(12 * density), Math.round(6 * density));
+        btn.setFocusable(false);
+        btn.setOnClickListener(v -> action.run());
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMarginEnd(Math.round(6 * density));
+        parent.addView(btn, lp);
+    }
+
+    private void updateTouchReorderBar() {
+        if (touchReorderBar == null || touchBarHint == null || touchArrowsGroup == null) return;
+        if (!reordering) {
+            hideTouchReorderBar();
+            return;
+        }
+        if (dockEditing) {
+            touchArrowsGroup.setVisibility(View.GONE);
+            if (dockEditAppKey != null || dockEditSlot < 0) {
+                touchBarHint.setText(R.string.touch_dock_slot_hint);
+            } else {
+                touchBarHint.setText(R.string.touch_dock_app_hint);
+            }
+        } else if (movingKey != null) {
+            touchArrowsGroup.setVisibility(View.VISIBLE);
+            touchBarHint.setText(R.string.touch_move_tile_hint);
+        } else {
+            touchArrowsGroup.setVisibility(View.GONE);
+            touchBarHint.setText(R.string.touch_pick_tile_hint);
+        }
+    }
+
+    private void hideTouchReorderBar() {
+        if (touchReorderBar != null) {
+            touchReorderBar.setVisibility(View.GONE);
+        }
     }
 
     /** While a tile is carried, every other tile is dimmed so the carried one stands out; otherwise all are full. */
@@ -1544,6 +1895,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         adapter.setReordering(false);
         glass.setAccent(festive ? festival.accentColor() : 0);
         btnReorder.setActivated(false);
+        hideTouchReorderBar();
         List<String> keys = adapter.movableKeys();
         List<String> before = orderAtStart;
         orderAtStart = null;
@@ -1625,6 +1977,9 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
                 }
                 focusTile(pos);
                 dimOthers();   // views that came into view or were rebound during the move
+                if (grid.getItemAnimator() != null && grid.getItemAnimator().isRunning()) {
+                    grid.getItemAnimator().isRunning(MainActivity.this::refitGlass);
+                }
             }
         });
     }
@@ -1677,19 +2032,12 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         root.offsetDescendantRectToMyCoords(card, r);
         float pad = 6f * density;        // matches GlassView's glow inset
         float scale = adapter.focusScale();
-        float w = card.getWidth() * scale + 2 * pad;
-        float h = card.getHeight() * scale + 2 * pad;
+        int w = Math.round(card.getWidth() * scale + 2 * pad);
+        int h = Math.round(card.getHeight() * scale + 2 * pad);
         float x = r.exactCenterX() - w / 2f;
         float y = r.exactCenterY() - h / 2f - (advancedEffects ? 4f * density : 0f);
 
-        ViewGroup.LayoutParams lp = glass.getLayoutParams();
-        if (lp.width != (int) w || lp.height != (int) h || card.getWidth() != glassCardW) {
-            lp.width = (int) w;
-            lp.height = (int) h;
-            glass.setLayoutParams(lp);
-            // GlassView draws its slab inset by pad, i.e. exactly over the zoomed tile: same corners as the tile.
-            glass.setRadius(AppAdapter.cornerRadius(card.getWidth(), density) * scale);
-        }
+        applyGlassSize(card, w, h, scale);
         glassCardW = card.getWidth();
         glassTargetX = x;
         glassTargetY = y;
@@ -1701,9 +2049,11 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
             glassAccent = accent;
             glass.setAccent(accent);
         }
+        glass.animate().cancel();
         if (!glassShown) {
             springX.cancel();
             springY.cancel();
+            glassScrollShift = 0f;
             glass.setTranslationX(x);
             glass.setTranslationY(y);
             if (animations && !reducedMotion) glass.animate().alpha(1f).setDuration(180).start();
@@ -1712,9 +2062,12 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         } else if (!animations) {
             springX.cancel();
             springY.cancel();
+            glassScrollShift = 0f;
             glass.setTranslationX(x);
             glass.setTranslationY(y);
+            glass.setAlpha(1f);
         } else {
+            glass.setAlpha(1f);
             springX.animateToFinalPosition(x);
             springY.animateToFinalPosition(y - glassScrollShift);
         }
@@ -1741,19 +2094,50 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         }
     }
 
-    /** Refits the glass to the focused holder once the grid layout and tile dimensions settle. */
+    /** Refits the glass to the focused holder once grid layout, padding, or scrolling settles. */
     private void refitGlass() {
         if (isDestroyed() || adapter.appCount() == 0 || libraryFocusPending) return;
         int pos = Math.max(0, Math.min(lastFocused, adapter.appCount() - 1));
         RecyclerView.ViewHolder vh = grid.findViewHolderForAdapterPosition(pos);
         View card = vh == null ? null : vh.itemView.findViewById(R.id.card);
         if (card == null || card.getWidth() <= 0 || !card.isFocused()) return;
+        Rect r = tileRect;
+        r.set(0, 0, card.getWidth(), card.getHeight());
+        root.offsetDescendantRectToMyCoords(card, r);
         float pad = 6f * density;
         float scale = adapter.focusScale();
-        int w = (int) (card.getWidth() * scale + 2 * pad);
-        int h = (int) (card.getHeight() * scale + 2 * pad);
-        if (!glassShown || card.getWidth() != glassCardW || glass.getWidth() != w || glass.getHeight() != h) {
+        int w = Math.round(card.getWidth() * scale + 2 * pad);
+        int h = Math.round(card.getHeight() * scale + 2 * pad);
+        float x = r.exactCenterX() - w / 2f;
+        float y = r.exactCenterY() - h / 2f - (advancedEffects ? 4f * density : 0f);
+        boolean sizeChanged = card.getWidth() != glassCardW || glass.getWidth() != w || glass.getHeight() != h;
+        boolean targetMoved = Math.abs(x - glassTargetX) > 0.5f || Math.abs(y - glassTargetY) > 0.5f;
+        boolean restingDrift = !springX.isRunning() && !springY.isRunning()
+                && (Math.abs(glass.getTranslationX() - x) > 0.5f || Math.abs(glass.getTranslationY() - y) > 0.5f);
+        if (!glassShown) {
             onTileFocused(pos, card);
+        } else if (sizeChanged || targetMoved || restingDrift) {
+            springX.cancel();
+            springY.cancel();
+            glassScrollShift = 0f;
+            applyGlassSize(card, w, h, scale);
+            glassCardW = card.getWidth();
+            glassTargetX = x;
+            glassTargetY = y;
+            glass.setTranslationX(x);
+            glass.setTranslationY(y);
+            glass.setAlpha(1f);
+        }
+    }
+
+    private void applyGlassSize(View card, int w, int h, float scale) {
+        ViewGroup.LayoutParams lp = glass.getLayoutParams();
+        if (lp.width != w || lp.height != h || card.getWidth() != glassCardW) {
+            lp.width = w;
+            lp.height = h;
+            glass.setLayoutParams(lp);
+            // GlassView draws its slab inset by pad, i.e. exactly over the zoomed tile: same corners as the tile.
+            glass.setRadius(AppAdapter.cornerRadius(card.getWidth(), density) * scale);
         }
     }
 
@@ -2076,6 +2460,9 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
     private void hideGlass() {
         if (!glassShown) return;
         glassShown = false;
+        springX.cancel();
+        springY.cancel();
+        glassScrollShift = 0f;
         glass.animate().cancel();
         if (animations && !reducedMotion) glass.animate().alpha(0f).setDuration(160).start();
         else glass.setAlpha(0f);
@@ -2116,7 +2503,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
     private void stopStats() {
         if (statsThread == null) return;
         statsBg.removeCallbacksAndMessages(null);
-        statsThread.quit();
+        statsThread.quitSafely();
         statsThread = null;
         statsBg = null;
         // Paused (the quick panel or an app on top): keep the last line on screen. Taking it away moved the grid up
@@ -2318,6 +2705,8 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         if (btnBluetooth.getVisibility() == View.VISIBLE) return btnBluetooth;
         if (btnWifi.getVisibility() == View.VISIBLE) return btnWifi;
         if (btnReorder.getVisibility() == View.VISIBLE) return btnReorder;
+        if (btnLibraryTop.getVisibility() == View.VISIBLE) return btnLibraryTop;
+        if (btnRecents.getVisibility() == View.VISIBLE) return btnRecents;
         return findViewById(R.id.btnSettings);
     }
 
@@ -2546,6 +2935,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
     }
 
     /** Shows the Wi-Fi network name on the button when we can read it, otherwise the connection type. */
+    @SuppressWarnings("deprecation")
     private void updateWifiLabel() {
         String text = getString(R.string.wifi);
         boolean vpn = false, online = false;
@@ -2556,6 +2946,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         try {
             ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
             boolean wifi = false, ethernet = false;
+            WifiInfo transportWifi = null;
             // All networks, not just the active one: with a VPN up the active network is the VPN itself.
             for (Network net : cm != null ? cm.getAllNetworks() : new Network[0]) {
                 NetworkCapabilities caps = cm.getNetworkCapabilities(net);
@@ -2567,7 +2958,13 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
                 if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue;
                 online = true;
                 if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) ethernet = true;
-                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) wifi = true;
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                    wifi = true;
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        Object ti = caps.getTransportInfo();
+                        if (ti instanceof WifiInfo) transportWifi = (WifiInfo) ti;
+                    }
+                }
             }
             if (!online) {
                 text = getString(R.string.offline);
@@ -2579,12 +2976,19 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
                 steady = true;
             } else if (wifi) {
                 WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
-                WifiInfo info = wm != null ? wm.getConnectionInfo() : null;
-                String ssid = info != null ? info.getSSID() : null;
-                flame = info != null ? Math.max(1, Math.min(4, WifiManager.calculateSignalLevel(info.getRssi(), 5))) : 3;
+                WifiInfo legacyInfo = wm != null ? wm.getConnectionInfo() : null;
+                WifiInfo info = transportWifi != null ? transportWifi
+                        : (latestWifiInfo != null ? latestWifiInfo : legacyInfo);
+                String ssid = extractSsid(info);
+                if (ssid == null) ssid = extractSsid(legacyInfo);
+                WifiInfo signalInfo = info != null ? info : legacyInfo;
+                flame = signalInfo != null
+                        ? Math.max(1, Math.min(4, WifiManager.calculateSignalLevel(signalInfo.getRssi(), 5)))
+                        : 3;
                 if (ssid != null) {
-                    ssid = ssid.replace("\"", "").trim();
-                    if (!ssid.isEmpty() && !ssid.contains("unknown") && !ssid.equals("0x")) text = ssid;
+                    text = ssid;
+                } else {
+                    maybeRequestWifiLocationPermission();
                 }
             }
         } catch (Exception ignored) {
@@ -2629,6 +3033,47 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
             if (wifiOnlineTint != null && btnWifi.getCompoundDrawableTintList() != tint) {
                 btnWifi.setCompoundDrawableTintList(tint);
             }
+        }
+    }
+
+    private static String extractSsid(WifiInfo info) {
+        if (info == null) return null;
+        String ssid = info.getSSID();
+        if (ssid == null) return null;
+        ssid = ssid.trim();
+        if (ssid.startsWith("\"") && ssid.endsWith("\"") && ssid.length() >= 2) {
+            ssid = ssid.substring(1, ssid.length() - 1).trim();
+        }
+        if (ssid.isEmpty() || ssid.equalsIgnoreCase("0x")
+                || ssid.toLowerCase(Locale.ROOT).contains("unknown ssid")) {
+            return null;
+        }
+        return ssid;
+    }
+
+    private void maybeRequestWifiLocationPermission() {
+        if (isFinishing() || isDestroyed()) return;
+        boolean fineGranted = checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
+                == PackageManager.PERMISSION_GRANTED;
+        if (fineGranted) return;
+        SharedPreferences permPrefs = getSharedPreferences(PERM_PREFS, MODE_PRIVATE);
+        if (permPrefs.getBoolean(KEY_ASKED_WIFI_LOCATION, false)) return;
+        permPrefs.edit().putBoolean(KEY_ASKED_WIFI_LOCATION, true).apply();
+        handler.post(() -> {
+            if (!isFinishing() && !isDestroyed()) {
+                requestPermissions(new String[]{
+                        Manifest.permission.ACCESS_FINE_LOCATION,
+                        Manifest.permission.ACCESS_COARSE_LOCATION
+                }, WIFI_LOCATION_REQUEST);
+            }
+        });
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, @NonNull String[] permissions, @NonNull int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == WIFI_LOCATION_REQUEST) {
+            handler.post(this::updateWifiLabel);
         }
     }
 
@@ -2743,35 +3188,34 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         open(systemIntent(Settings.ACTION_BLUETOOTH_SETTINGS));
     }
 
-    private long lastWeatherFetch;
-
-    private void fetchLiveWeather() {
-        if (weatherText == null || weatherText.getVisibility() != View.VISIBLE) return;
+    private void fetchLiveWeather(boolean force) {
+        if (weatherText == null) return;
+        SharedPreferences weatherPrefs = getSharedPreferences("tvhome_weather", Context.MODE_PRIVATE);
         long now = System.currentTimeMillis();
-        if (now - lastWeatherFetch < 30 * 60 * 1000L) return;
-        lastWeatherFetch = now;
-        java.util.concurrent.ExecutorService executor = Executors.newSingleThreadExecutor();
-        executor.execute(() -> {
+        long lastFetched = weatherPrefs.getLong("weather_fetched_at", 0L);
+        boolean expired = now < lastFetched || (now - lastFetched >= WEATHER_REFRESH_MS);
+        if (!force && !weatherPendingPowerOnRefresh && !expired) return;
+        if (!weatherFetchInFlight.compareAndSet(false, true)) return;
+        final WeakReference<MainActivity> ref = new WeakReference<>(this);
+        final Context appCtx = getApplicationContext();
+        WEATHER_EXECUTOR.execute(() -> {
             try {
                 String cityName = null;
                 double lat = 0, lon = 0;
                 boolean haveCoords = false;
 
-                // 1. Try Device Location (LocationManager)
                 try {
-                    LocationManager lm = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
-                    if (lm != null && (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
-                            || checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED)) {
+                    LocationManager lm = (LocationManager) appCtx.getSystemService(Context.LOCATION_SERVICE);
+                    if (lm != null && (appCtx.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                            || appCtx.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED)) {
                         Location loc = lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER);
-                        if (loc == null) {
-                            loc = lm.getLastKnownLocation(LocationManager.PASSIVE_PROVIDER);
-                        }
+                        if (loc == null) loc = lm.getLastKnownLocation(LocationManager.PASSIVE_PROVIDER);
                         if (loc != null) {
                             lat = loc.getLatitude();
                             lon = loc.getLongitude();
                             haveCoords = true;
                             try {
-                                Geocoder geocoder = new Geocoder(MainActivity.this, Locale.getDefault());
+                                Geocoder geocoder = new Geocoder(appCtx, Locale.getDefault());
                                 List<Address> addresses = geocoder.getFromLocation(lat, lon, 1);
                                 if (addresses != null && !addresses.isEmpty()) {
                                     Address addr = addresses.get(0);
@@ -2784,20 +3228,20 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
                     }
                 } catch (Exception ignored) {}
 
-                // 2. Fallback to IP-based Geolocation if coordinates or city not found
                 if (!haveCoords || cityName == null || cityName.isEmpty()) {
+                    HttpURLConnection conn = null;
                     try {
                         URL ipUrl = new URL("http://ip-api.com/json");
-                        HttpURLConnection conn = (HttpURLConnection) ipUrl.openConnection();
+                        conn = (HttpURLConnection) ipUrl.openConnection();
                         conn.setConnectTimeout(5000);
                         conn.setReadTimeout(5000);
                         conn.setRequestMethod("GET");
                         if (conn.getResponseCode() == 200) {
-                            BufferedReader reader = new BufferedReader(new InputStreamReader(conn.getInputStream()));
                             StringBuilder sb = new StringBuilder();
-                            String line;
-                            while ((line = reader.readLine()) != null) sb.append(line);
-                            reader.close();
+                            try (BufferedReader reader = new BufferedReader(new InputStreamReader(conn.getInputStream()))) {
+                                String line;
+                                while ((line = reader.readLine()) != null) sb.append(line);
+                            }
                             JSONObject ipJson = new JSONObject(sb.toString());
                             if ("success".equals(ipJson.optString("status"))) {
                                 if (cityName == null || cityName.isEmpty()) {
@@ -2806,62 +3250,68 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
                                 if (!haveCoords) {
                                     lat = ipJson.optDouble("lat", 0);
                                     lon = ipJson.optDouble("lon", 0);
-                                    haveCoords = true;
+                                    haveCoords = lat != 0 || lon != 0;
                                 }
                             }
                         }
-                        conn.disconnect();
-                    } catch (Exception ignored) {}
+                    } catch (Exception ignored) {
+                    } finally {
+                        if (conn != null) conn.disconnect();
+                    }
                 }
 
-                if (!haveCoords) {
-                    lat = 13.0827;
-                    lon = 80.2707;
-                    if (cityName == null) cityName = "Chennai";
-                }
-                if (cityName == null || cityName.isEmpty()) {
-                    cityName = "Chennai";
-                }
+                if (!haveCoords) return;
 
-                // 3. Fetch current weather from Open-Meteo
                 String weatherUrlStr = String.format(Locale.US,
                         "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f&current_weather=true",
                         lat, lon);
-                URL weatherUrl = new URL(weatherUrlStr);
-                HttpURLConnection conn = (HttpURLConnection) weatherUrl.openConnection();
-                conn.setConnectTimeout(5000);
-                conn.setReadTimeout(5000);
-                conn.setRequestMethod("GET");
-                if (conn.getResponseCode() == 200) {
-                    BufferedReader reader = new BufferedReader(new InputStreamReader(conn.getInputStream()));
-                    StringBuilder sb = new StringBuilder();
-                    String line;
-                    while ((line = reader.readLine()) != null) sb.append(line);
-                    reader.close();
-                    JSONObject res = new JSONObject(sb.toString());
-                    JSONObject current = res.getJSONObject("current_weather");
-                    double temp = current.getDouble("temperature");
-                    int code = current.getInt("weathercode");
-                    String condition = parseWeatherCode(code);
-                    String result = cityName + " " + Math.round(temp) + "°C · " + condition;
-
-                    getSharedPreferences("tvhome_weather", Context.MODE_PRIVATE)
-                            .edit()
-                            .putString("weather_info", result)
-                            .apply();
-
-                    runOnUiThread(() -> {
-                        if (weatherText != null) {
-                            weatherText.setText(result);
-                            weatherText.setVisibility(View.VISIBLE);
-                            updateAdaptiveWallpaperTone();
+                HttpURLConnection conn = null;
+                try {
+                    URL weatherUrl = new URL(weatherUrlStr);
+                    conn = (HttpURLConnection) weatherUrl.openConnection();
+                    conn.setConnectTimeout(5000);
+                    conn.setReadTimeout(5000);
+                    conn.setRequestMethod("GET");
+                    if (conn.getResponseCode() == 200) {
+                        StringBuilder sb = new StringBuilder();
+                        try (BufferedReader reader = new BufferedReader(new InputStreamReader(conn.getInputStream()))) {
+                            String line;
+                            while ((line = reader.readLine()) != null) sb.append(line);
                         }
-                    });
+                        JSONObject res = new JSONObject(sb.toString());
+                        JSONObject current = res.getJSONObject("current_weather");
+                        double temp = current.getDouble("temperature");
+                        int code = current.getInt("weathercode");
+                        String condition = parseWeatherCode(code);
+                        String tempText = Math.round(temp) + "°C · " + condition;
+                        String result = (cityName != null && !cityName.trim().isEmpty())
+                                ? cityName.trim() + " " + tempText : tempText;
+
+                        weatherPendingPowerOnRefresh = false;
+                        appCtx.getSharedPreferences("tvhome_weather", Context.MODE_PRIVATE)
+                                .edit()
+                                .putString("weather_info", result)
+                                .putLong("weather_fetched_at", System.currentTimeMillis())
+                                .apply();
+
+                        MainActivity activity = ref.get();
+                        if (activity != null && !activity.isFinishing() && !activity.isDestroyed()) {
+                            activity.runOnUiThread(() -> {
+                                MainActivity alive = ref.get();
+                                if (alive != null && !alive.isFinishing() && !alive.isDestroyed() && alive.weatherText != null) {
+                                    alive.weatherText.setText(result);
+                                    alive.weatherText.setVisibility(View.VISIBLE);
+                                    alive.updateAdaptiveWallpaperTone();
+                                }
+                            });
+                        }
+                    }
+                } finally {
+                    if (conn != null) conn.disconnect();
                 }
-                conn.disconnect();
             } catch (Exception ignored) {
             } finally {
-                executor.shutdown();
+                weatherFetchInFlight.set(false);
             }
         });
     }
@@ -2985,14 +3435,14 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
 
     @Override
     public boolean onKeyLongPress(int keyCode, KeyEvent event) {
-        int recentTrigger = getSharedPreferences(Config.SETTINGS_NAME, MODE_PRIVATE)
-                .getInt("recent_apps_trigger", 0);
-        if (recentTrigger == 1 && (keyCode == KeyEvent.KEYCODE_HOME || keyCode == KeyEvent.KEYCODE_ALL_APPS)) {
-            Intent recents = new Intent(this, RecentsActivity.class);
-            recents.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            try {
-                startActivity(recents);
-            } catch (Exception ignored) {}
+        if (recentAppsTrigger == 1 && (keyCode == KeyEvent.KEYCODE_HOME || keyCode == KeyEvent.KEYCODE_ALL_APPS)) {
+            RemoteKeys.openRecents(this);
+            return true;
+        }
+        if (screenBlanker && !reordering && openPopup == null && cardPrompt == null
+                && appLibrary == null && keyCode == KeyEvent.KEYCODE_BACK) {
+            backBlankerLongPress = true;
+            startActivity(new Intent(this, BlankActivity.class));
             return true;
         }
         return super.onKeyLongPress(keyCode, event);
@@ -3235,10 +3685,12 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
 
         int alignment = getResources().getBoolean(R.bool.rtl_menu_bar) != underGear ? Gravity.END : Gravity.START;
         dropIn(popup, panel, anchor, alignment);
-        rows.getChildAt(0).requestFocus();
+        installDropdownDismissKeys(popup, rows, anchor);
+        if (rows.getChildCount() > 0) rows.getChildAt(0).requestFocus();
     }
 
     private PopupWindow glassPopup(View panel, int width) {
+        panel.setBackground(LauncherSettingsActivity.createGlassPanelDrawable(density, panelOpacity));
         final PopupWindow popup = new PopupWindow(panel, width, ViewGroup.LayoutParams.WRAP_CONTENT, true);
         popup.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));   // needed for Back to dismiss
         popup.setOutsideTouchable(true);
@@ -3324,7 +3776,8 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         panel.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED);
         popup.setWidth(Math.max((int) (220 * density), Math.min(panel.getMeasuredWidth(), (int) (360 * density))));
         dropIn(popup, panel, anchor, getResources().getBoolean(R.bool.rtl_menu_bar) ? Gravity.START : Gravity.END);
-        rows.getChildAt(0).requestFocus();
+        installDropdownDismissKeys(popup, rows, anchor);
+        if (rows.getChildCount() > 0) rows.getChildAt(0).requestFocus();
     }
 
     /** The header opens launcher settings directly; hold OK keeps the extra home actions available. */
@@ -3333,17 +3786,22 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         View panel = getLayoutInflater().inflate(R.layout.popup_inputs, root, false);
         LinearLayout rows = panel.findViewById(R.id.rows);
         PopupWindow popup = glassPopup(panel, (int) (200 * density));
-        if (!launcherSettingsButton) addSettingsMenuRow(rows, popup, R.string.launcher_settings, () -> startActivityForResult(
+        if (touchControls || !launcherSettingsButton) addSettingsMenuRow(rows, popup, anchor, R.string.launcher_settings, () -> startActivityForResult(
                 new Intent(this, LauncherSettingsActivity.class), LAUNCHER_SETTINGS_REQUEST));
-        if (moduleCards) addSettingsMenuRow(rows, popup, R.string.module_cards, this::showModuleCards);
-        if (dockRow) addSettingsMenuRow(rows, popup, R.string.dock_edit, this::startDockEdit);
-        addSettingsMenuRow(rows, popup, R.string.reorder, this::toggleReorder);
+        if (touchControls) {
+            addSettingsMenuRow(rows, popup, anchor, R.string.tv_settings, () -> open(systemIntent(Settings.ACTION_SETTINGS)));
+            addSettingsMenuRow(rows, popup, anchor, R.string.recent_apps_title, () -> RemoteKeys.openRecents(this));
+            if (appLibraryEnabled) addSettingsMenuRow(rows, popup, anchor, R.string.app_library, this::onLibraryRequested);
+        }
+        if (moduleCards) addSettingsMenuRow(rows, popup, anchor, R.string.module_cards, this::showModuleCards);
+        if (dockRow) addSettingsMenuRow(rows, popup, anchor, R.string.dock_edit, this::startDockEdit);
+        addSettingsMenuRow(rows, popup, anchor, R.string.reorder, this::toggleReorder);
         panel.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED);
         popup.setWidth(Math.max((int) (200 * density), panel.getMeasuredWidth()));
         // Hebrew puts Settings at the left of the header: grow the menu inward from it.
         dropIn(popup, panel, anchor, getResources().getBoolean(R.bool.rtl_menu_bar)
                 ? Gravity.START : Gravity.END);
-        rows.getChildAt(0).requestFocus();
+        if (rows.getChildCount() > 0) rows.getChildAt(0).requestFocus();
     }
 
     /**
@@ -3353,7 +3811,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
      */
     @Override
     public void onTileLongPress(int position, View card) {
-        if (reordering) return;
+        if (reordering || openPopup != null) return;
         String key = adapter.keyAt(position);
         String pkg = adapter.packageAt(position);
         // Empty dock slots and the Default-home tile carry the launcher's own package: no menu for them.
@@ -3361,10 +3819,30 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         View panel = getLayoutInflater().inflate(R.layout.popup_inputs, root, false);
         LinearLayout rows = panel.findViewById(R.id.rows);
         PopupWindow popup = glassPopup(panel, (int) (200 * density));
-        addSettingsMenuRow(rows, popup, R.string.library_app_info, () -> open(new Intent(
-                Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + pkg))));
-        addSettingsMenuRow(rows, popup, R.string.action_uninstall, () -> open(new Intent(
-                Intent.ACTION_DELETE, Uri.parse("package:" + pkg))));
+        if (dockRow && position < adapter.movableCount()) {
+            boolean inDock = position < COLUMNS;
+            addSettingsMenuRow(rows, popup, card, inDock ? R.string.tile_replace_in_dock : R.string.tile_add_to_dock,
+                    () -> startDockEditFor(key, inDock));
+        }
+        if (position < adapter.movableCount()) {
+            addSettingsMenuRow(rows, popup, card, R.string.tile_move, () -> {
+                if (!beginReorder()) return;
+                int at = adapter.positionOf(key);   // beginReorder can rebuild the tiles
+                if (at < 0) return;
+                focusTile(at);
+                pickUp(at);
+                Toast.makeText(this, R.string.reorder_hint, Toast.LENGTH_LONG).show();
+            });
+        }
+        if (appLibraryEnabled) {
+            addSettingsMenuRow(rows, popup, card, R.string.library_remove_shortcut, () -> {
+                if (LibraryApps.save(this, pkg, false)) reloadApps(false);
+                else Toast.makeText(this, R.string.library_save_failed, Toast.LENGTH_LONG).show();
+            });
+        }
+        addSettingsMenuRow(rows, popup, card, R.string.library_app_info, () -> open(
+                new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + pkg))));
+        addSettingsMenuRow(rows, popup, card, R.string.action_uninstall, () -> uninstallPackage(pkg));
         panel.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED);
         popup.setWidth(Math.max((int) (200 * density), panel.getMeasuredWidth()));
         // Dock tiles sit near the bottom of the screen: open the menu above the tile when it would not fit below.
@@ -3385,7 +3863,83 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         rows.getChildAt(0).requestFocus();
     }
 
-    private void addSettingsMenuRow(LinearLayout rows, PopupWindow popup, int title, Runnable action) {
+    private void uninstallPackage(String pkg) {
+        try {
+            ApplicationInfo ai = getPackageManager().getApplicationInfo(pkg, 0);
+            boolean systemApp = (ai.flags & ApplicationInfo.FLAG_SYSTEM) != 0;
+            boolean updatedSystem = (ai.flags & ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0;
+            if (systemApp && !updatedSystem) {
+                Toast.makeText(this, R.string.uninstall_system_app, Toast.LENGTH_LONG).show();
+                return;
+            }
+        } catch (PackageManager.NameNotFoundException e) {
+            Toast.makeText(this, R.string.not_available, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        Intent uninstall = new Intent(Intent.ACTION_DELETE, Uri.parse("package:" + pkg))
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        if (getPackageManager().resolveActivity(uninstall, 0) == null) {
+            Toast.makeText(this, R.string.not_available, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        try {
+            startActivity(uninstall);
+        } catch (ActivityNotFoundException | SecurityException e) {
+            Toast.makeText(this, R.string.not_available, Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void installDropdownDismissKeys(PopupWindow popup, LinearLayout rows, View anchor) {
+        for (int i = 0; i < rows.getChildCount(); i++) {
+            View child = rows.getChildAt(i);
+            if (!child.isFocusable()) continue;
+            child.setOnKeyListener((v, code, event) -> handleDropdownMoveAway(popup, rows, v, anchor, code, event));
+        }
+    }
+
+    private boolean handleDropdownMoveAway(PopupWindow popup, LinearLayout rows, View focusedRow, View anchor,
+            int code, KeyEvent event) {
+        if (code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_ESCAPE) {
+            if (event.getAction() == KeyEvent.ACTION_DOWN) return true;
+            if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) {
+                popup.dismiss();
+                if (anchor != null) anchor.requestFocus();
+            }
+            return true;
+        }
+        if (event.getAction() != KeyEvent.ACTION_DOWN || event.getRepeatCount() != 0) return false;
+        if (code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_DPAD_RIGHT) {
+            popup.dismiss();
+            if (anchor != null) {
+                View next = anchor.focusSearch(code == KeyEvent.KEYCODE_DPAD_LEFT ? View.FOCUS_LEFT : View.FOCUS_RIGHT);
+                if (next != null && next.getParent() == anchor.getParent()
+                        && next.getVisibility() == View.VISIBLE && next.isFocusable()) {
+                    next.requestFocus();
+                } else {
+                    anchor.requestFocus();
+                }
+            }
+            return true;
+        }
+        if (code == KeyEvent.KEYCODE_DPAD_UP) {
+            View first = null;
+            for (int i = 0; i < rows.getChildCount(); i++) {
+                View c = rows.getChildAt(i);
+                if (c.isFocusable()) {
+                    first = c;
+                    break;
+                }
+            }
+            if (first == focusedRow) {
+                popup.dismiss();
+                if (anchor != null) anchor.requestFocus();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void addSettingsMenuRow(LinearLayout rows, PopupWindow popup, View anchor, int title, Runnable action) {
         View row = getLayoutInflater().inflate(R.layout.item_input, rows, false);
         row.findViewById(R.id.icon).setVisibility(View.GONE);
         row.findViewById(R.id.dot).setVisibility(View.GONE);
@@ -3398,7 +3952,9 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         // The OK-up after opening the menu must not activate its first row.
         final boolean[] pressed = {false};
         row.setOnKeyListener((v, code, event) -> {
-            if (code != KeyEvent.KEYCODE_DPAD_CENTER && code != KeyEvent.KEYCODE_ENTER) return false;
+            if (handleDropdownMoveAway(popup, rows, v, anchor, code, event)) return true;
+            if (code != KeyEvent.KEYCODE_DPAD_CENTER && code != KeyEvent.KEYCODE_ENTER
+                    && code != KeyEvent.KEYCODE_NUMPAD_ENTER) return false;
             if (event.getAction() == KeyEvent.ACTION_DOWN) {
                 if (event.getRepeatCount() == 0) pressed[0] = true;
                 return true;

@@ -7,9 +7,10 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
-import android.os.UserManager;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
+import android.os.UserManager;
 import android.provider.Settings;
 import android.view.KeyEvent;
 import android.view.accessibility.AccessibilityEvent;
@@ -22,15 +23,8 @@ import java.util.Set;
 
 /**
  * Sends the remote's Home button to this launcher on remotes that emit KEYCODE_ALL_APPS for Home
- * (Xiaomi sticks and boxes). Android TV 9 routes that key only to the system-image launcher, so once
- * the stock launcher is disabled the button does nothing. Every other key passes through untouched.
- *
- * With stock_home_redirect set, it also sends the stock launcher's home screen back here, for firmware that turns
- * that launcher on again after it was disabled (XGIMI's xrmservice does, on its own remote keys).
- *
- * Enable over adb:
- *   settings put secure enabled_accessibility_services com.gathin.tvhome/.HomeKeyService
- *   settings put secure accessibility_enabled 1
+ * (Xiaomi sticks and boxes) and routes Settings / Recent apps / app_keys globally. Every other key
+ * passes through untouched immediately so Volume/DPAD key auto-repeat is preserved.
  */
 public class HomeKeyService extends AccessibilityService {
 
@@ -42,6 +36,7 @@ public class HomeKeyService extends AccessibilityService {
     private long homeKeyDownTime = 0;
     private boolean homeLongPressTriggered = false;
     private boolean settingsPanel;
+    private int recentTrigger;
     /** app_keys, the same maps InputKeyService reads, for setups that run only this service. */
     private Map<Integer, String> appKeys = Collections.emptyMap();
     private Map<Integer, String> appScancodes = Collections.emptyMap();
@@ -50,61 +45,74 @@ public class HomeKeyService extends AccessibilityService {
 
     /** Waits for the user to unlock when Android binds this service at boot; null once the config is read. */
     private BroadcastReceiver unlockReceiver;
+    private SharedPreferences prefs;
+    private SharedPreferences.OnSharedPreferenceChangeListener prefsListener;
     /** The stock launcher's HOME activities (stock_home_redirect), disabled ones included. */
     private final Set<String> stockHome = new HashSet<>();
+    private String lastRecordedPkg;
 
     @Override
     protected void onServiceConnected() {
         super.onServiceConnected();
         settingsScancodes = getResources().getIntArray(R.array.settings_key_scancodes);
-        // The service is directBootAware: Android 11 skips a service that is not while the user is still
-        // locked at boot, writes accessibility_enabled=0 and, on TCL G03 firmware, never binds it after the
-        // unlock. Config.load reads credential-protected storage, so wait for the unlock before reading it.
         UserManager users = getSystemService(UserManager.class);
-        android.content.SharedPreferences prefs = getSharedPreferences(Config.SETTINGS_NAME, MODE_PRIVATE);
-        prefs.registerOnSharedPreferenceChangeListener((p, k) -> loadConfig());
-        if (users.isUserUnlocked()) {
-            loadConfig();
+        if (users != null && users.isUserUnlocked()) {
+            onUserUnlocked();
             return;
         }
         unlockReceiver = new BroadcastReceiver() {
             @Override
             public void onReceive(Context context, Intent intent) {
                 stopWaitingForUnlock();
-                loadConfig();
+                onUserUnlocked();
             }
         };
         registerReceiver(unlockReceiver, new IntentFilter(Intent.ACTION_USER_UNLOCKED));
-        // The unlock may have happened between the check and the registration.
-        if (users.isUserUnlocked()) {
+        if (users != null && users.isUserUnlocked()) {
             stopWaitingForUnlock();
-            loadConfig();
+            onUserUnlocked();
         }
+    }
+
+    private void onUserUnlocked() {
+        if (prefs == null) {
+            prefs = getSharedPreferences(Config.SETTINGS_NAME, MODE_PRIVATE);
+            prefsListener = (p, k) -> loadConfig();
+            prefs.registerOnSharedPreferenceChangeListener(prefsListener);
+        }
+        loadConfig();
     }
 
     private void stopWaitingForUnlock() {
         if (unlockReceiver == null) return;
-        unregisterReceiver(unlockReceiver);
+        try {
+            unregisterReceiver(unlockReceiver);
+        } catch (IllegalArgumentException ignored) {
+        }
         unlockReceiver = null;
     }
 
     @Override
     public void onDestroy() {
         stopWaitingForUnlock();
+        if (prefs != null && prefsListener != null) {
+            prefs.unregisterOnSharedPreferenceChangeListener(prefsListener);
+            prefsListener = null;
+        }
         super.onDestroy();
     }
 
     private void loadConfig() {
-        // Keycodes and the panel choice can also come from a theme; theme.sh restarts this service.
         Config config = Config.load(this);
-        // restore_key_services: note that this helper runs, so Home can put it back after a force stop. Here, not
-        // in onServiceConnected: the note is in credential-protected storage too, readable only after the unlock.
         repairRecord = config.restoreKeyServices;
         if (repairRecord) ServiceRepair.connected(this, getClass());
         settingsKeycodes = config.settingsKeycodes;
         settingsPanel = config.settingsKeyPanel;
+        recentTrigger = config.recentAppsTrigger;
         appKeys = RemoteKeys.parseAppKeys(config.appKeys);
         appScancodes = RemoteKeys.parseAppScancodes(config.appKeys);
+        holdAppKeys = RemoteKeys.parseHoldAppKeys(config.appKeys);
+        holdAppScancodes = RemoteKeys.parseHoldAppScancodes(config.appKeys);
         RemoteKeys.applyKeyFilter(this, config.keyFilter);
         stockHome.clear();
         if (!config.stockHomeRedirect.isEmpty()) {
@@ -114,27 +122,34 @@ public class HomeKeyService extends AccessibilityService {
             }
         }
         AccessibilityServiceInfo info = getServiceInfo();
-        if (info != null) {
+        if (info != null && (info.eventTypes & AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) == 0) {
             info.eventTypes |= AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED;
             setServiceInfo(info);
         }
-        holdAppKeys = RemoteKeys.parseHoldAppKeys(config.appKeys);
-        holdAppScancodes = RemoteKeys.parseHoldAppScancodes(config.appKeys);
     }
 
     private boolean isSettingsKey(KeyEvent event) {
-        if (event.getKeyCode() == KeyEvent.KEYCODE_SETTINGS) return true;
-        for (int code : settingsScancodes) if (event.getScanCode() == code) return true;
-        for (int code : settingsKeycodes) if (event.getKeyCode() == code) return true;
+        int code = event.getKeyCode();
+        if (code == KeyEvent.KEYCODE_SETTINGS) return true;
+        int scan = event.getScanCode();
+        for (int sc : settingsScancodes) if (scan == sc) return true;
+        for (int kc : settingsKeycodes) if (code == kc) return true;
         return false;
     }
 
     @Override
     protected boolean onKeyEvent(KeyEvent event) {
-        // A scancode entry is more specific than any keycode, so it goes first.
-        if (RemoteKeys.handle(this, event, appScancodes.get(event.getScanCode()),
-                holdAppScancodes.get(event.getScanCode()))) return true;
-        // The stock launcher handled the remote's Settings button; with it disabled the button does nothing.
+        int scan = event.getScanCode();
+        if (scan > 0 && (!appScancodes.isEmpty() || !holdAppScancodes.isEmpty())) {
+            if (RemoteKeys.handle(this, event, appScancodes.get(scan), holdAppScancodes.get(scan))) {
+                return true;
+            }
+        }
+        int code = event.getKeyCode();
+        if (code == KeyEvent.KEYCODE_VOLUME_UP || code == KeyEvent.KEYCODE_VOLUME_DOWN
+                || code == KeyEvent.KEYCODE_VOLUME_MUTE) {
+            return RemoteKeys.handle(this, event, appKeys.get(code), holdAppKeys.get(code));
+        }
         if (isSettingsKey(event)) {
             if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) {
                 Intent open = settingsPanel ? new Intent(this, QuickSettingsActivity.class)
@@ -147,51 +162,17 @@ public class HomeKeyService extends AccessibilityService {
             }
             return true;
         }
-        int recentTrigger = getSharedPreferences(Config.SETTINGS_NAME, MODE_PRIVATE)
-                .getInt("recent_apps_trigger", 0);
-        if (recentTrigger == 0 && (event.getKeyCode() == 192 || event.getKeyCode() == KeyEvent.KEYCODE_BUTTON_5)) {
-            if (event.getAction() == KeyEvent.ACTION_DOWN) {
-                Intent recents = new Intent(this, RecentsActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                try { startActivity(recents); } catch (Exception ignored) {}
-            }
-            return true;
-        }
-        if (recentTrigger == 2 && (event.getKeyCode() == KeyEvent.KEYCODE_TV || event.getKeyCode() == 170)) {
-            if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) {
-                Intent recents = new Intent(this, RecentsActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                try { startActivity(recents); } catch (Exception ignored) {}
-            }
-            return true;
-        }
-        if (recentTrigger == 3 && event.getKeyCode() == KeyEvent.KEYCODE_MENU) {
-            if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) {
-                Intent recents = new Intent(this, RecentsActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                try { startActivity(recents); } catch (Exception ignored) {}
-            }
-            return true;
-        }
-        if (recentTrigger == 4 && event.getKeyCode() == KeyEvent.KEYCODE_GUIDE) {
-            if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) {
-                Intent recents = new Intent(this, RecentsActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                try { startActivity(recents); } catch (Exception ignored) {}
-            }
-            return true;
-        }
-        if (RemoteKeys.handle(this, event, appKeys.get(event.getKeyCode()),
-                holdAppKeys.get(event.getKeyCode()))) return true;
-        if (event.getKeyCode() == KeyEvent.KEYCODE_ALL_APPS || event.getKeyCode() == KeyEvent.KEYCODE_HOME) {
+        if (RemoteKeys.handleRecentTrigger(this, event, recentTrigger)) return true;
+        if (RemoteKeys.handle(this, event, appKeys.get(code), holdAppKeys.get(code))) return true;
+        if (code == KeyEvent.KEYCODE_ALL_APPS || code == KeyEvent.KEYCODE_HOME) {
             if (event.getAction() == KeyEvent.ACTION_DOWN) {
                 if (event.getRepeatCount() == 0) {
                     homeKeyDownTime = android.os.SystemClock.uptimeMillis();
                     homeLongPressTriggered = false;
                 } else if (event.getRepeatCount() > 0 && !homeLongPressTriggered) {
-                    if (recentTrigger == 1 && android.os.SystemClock.uptimeMillis() - homeKeyDownTime >= 450) {
+                    if (recentTrigger == 1 && android.os.SystemClock.uptimeMillis() - homeKeyDownTime >= RemoteKeys.HOLD_MS) {
                         homeLongPressTriggered = true;
-                        Intent recents = new Intent(this, RecentsActivity.class);
-                        recents.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                        try {
-                            startActivity(recents);
-                        } catch (Exception ignored) {}
+                        RemoteKeys.openRecents(this);
                         return true;
                     }
                 }
@@ -201,7 +182,7 @@ public class HomeKeyService extends AccessibilityService {
                     return true;
                 }
                 homeKeyDownTime = 0;
-                if (event.getKeyCode() == KeyEvent.KEYCODE_ALL_APPS && !event.isCanceled()) {
+                if (code == KeyEvent.KEYCODE_ALL_APPS && !event.isCanceled()) {
                     Intent home = new Intent(Intent.ACTION_MAIN)
                             .addCategory(Intent.CATEGORY_HOME)
                             .setPackage(getPackageName())
@@ -210,7 +191,7 @@ public class HomeKeyService extends AccessibilityService {
                     return true;
                 }
             }
-            if (event.getKeyCode() == KeyEvent.KEYCODE_ALL_APPS) return true;
+            if (code == KeyEvent.KEYCODE_ALL_APPS) return true;
         }
         return false;
     }
@@ -224,17 +205,16 @@ public class HomeKeyService extends AccessibilityService {
 
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
-        if (event.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-            CharSequence pkgName = event.getPackageName();
-            if (pkgName != null) {
-                String pkg = pkgName.toString();
-                if (!pkg.equals(getPackageName()) && !RecentApps.isExcluded(pkg)) {
-                    RecentApps.record(this, pkg);
-                }
+        if (event.getEventType() != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return;
+        CharSequence pkgName = event.getPackageName();
+        if (pkgName != null) {
+            String pkg = pkgName.toString();
+            if (!pkg.equals(getPackageName()) && !pkg.equals(lastRecordedPkg) && !RecentApps.isExcluded(pkg)) {
+                lastRecordedPkg = pkg;
+                RecentApps.record(this, pkg);
             }
         }
-        // stock_home_redirect: the firmware turned the stock launcher back on and its home screen came up.
-        if (stockHome.isEmpty() || event.getEventType() != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return;
+        if (stockHome.isEmpty()) return;
         CharSequence cls = event.getClassName();
         if (cls != null && stockHome.contains(cls.toString())) {
             startActivity(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME).setPackage(getPackageName())

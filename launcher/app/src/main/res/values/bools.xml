@@ -4,4 +4,6 @@
     <bool name="rtl_menu_bar">false</bool>
     <!-- Other locales keep the date on one line, ellipsized as before. -->
     <bool name="date_single_line">true</bool>
+    <!-- Overridden to true in the touch product flavor for touch-first navigation controls. -->
+    <bool name="touch_controls">false</bool>
 </resources>

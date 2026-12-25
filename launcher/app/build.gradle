@@ -16,6 +16,18 @@ android {
         resourceConfigurations += ['en', 'in', 'hi', 'de', 'es', 'fr', 'ru', 'zh-rCN', 'zh-rTW', 'th', 'ar', 'iw', 'tr', 'pt', 'vi', 'it']
     }
 
+    flavorDimensions 'edition'
+    productFlavors {
+        tv {
+            dimension 'edition'
+        }
+        touch {
+            dimension 'edition'
+            applicationIdSuffix '.touch'
+            versionNameSuffix '-touch'
+        }
+    }
+
     buildTypes {
         release {
             // R8 strips and optimises the code (AndroidX included): smaller APK, faster start on a slow TV CPU.
@@ -38,6 +50,13 @@ android {
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
+    }
+
+    sourceSets {
+        main {
+            // Bundle user wallpaper placed in launcher/app/assets/ alongside src/main/assets.
+            assets.srcDirs = ['src/main/assets', 'assets']
+        }
     }
 }
 

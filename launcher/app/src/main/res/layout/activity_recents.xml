@@ -19,25 +19,39 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginBottom="24dp"
-            android:orientation="vertical">
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:orientation="vertical">
+
+                <TextView
+                    android:id="@+id/recentsTitle"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="@string/recent_apps_title"
+                    android:textColor="#FFFFFFFF"
+                    android:textSize="28sp"
+                    android:fontFamily="@string/font_medium" />
+
+                <TextView
+                    android:id="@+id/recentsRamStats"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:textColor="#B3FFFFFF"
+                    android:textSize="14sp"
+                    android:fontFamily="@string/font_regular" />
+            </LinearLayout>
 
             <TextView
-                android:id="@+id/recentsTitle"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="@string/recent_apps_title"
-                android:textColor="#FFFFFFFF"
-                android:textSize="28sp"
-                android:fontFamily="@string/font_medium" />
-
-            <TextView
-                android:id="@+id/recentsRamStats"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="4dp"
-                android:textColor="#B3FFFFFF"
-                android:textSize="14sp"
-                android:fontFamily="@string/font_regular" />
+                android:id="@+id/btnCloseRecents"
+                style="@style/TopButton"
+                android:text="@string/touch_close"
+                android:visibility="gone" />
         </LinearLayout>
 
         <!-- Empty state -->
@@ -89,11 +103,12 @@
             android:focusable="true" />
 
         <TextView
+            android:id="@+id/recentsHint"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_gravity="center_horizontal"
             android:layout_marginTop="8dp"
-            android:text="Press OK to switch to app • Press UP or Kill to terminate and free RAM"
+            android:text="Press OK to switch to app • Press UP to close and free RAM"
             android:textColor="#66FFFFFF"
             android:textSize="12sp"
             android:fontFamily="@string/font_light" />

@@ -1,25 +1,29 @@
 package com.gathin.tvhome;
 
+import android.Manifest;
 import android.app.ActivityManager;
 import android.content.Context;
-import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
-import android.content.pm.ResolveInfo;
 import android.graphics.drawable.Drawable;
+import android.os.Debug;
 
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 
 /**
  * Tracks recently opened apps and provides background process termination to reclaim RAM.
+ * Designed to be safe when called from background threads without fabricating unavailable RAM figures.
  */
 final class RecentApps {
     private static final String PREF_NAME = "tvhome_recent_apps";
@@ -47,17 +51,14 @@ final class RecentApps {
 
     static boolean isExcluded(String pkg) {
         if (pkg == null || pkg.isEmpty()) return true;
-        String lower = pkg.toLowerCase();
+        String lower = pkg.toLowerCase(Locale.ROOT);
 
-        // System core components
         if (lower.equals("android") || lower.startsWith("com.android.") || lower.startsWith("com.google.android.")) {
-            // Keep user streaming apps even if under google domain
             if (!lower.equals("com.google.android.youtube") && !lower.equals("com.google.android.youtube.tv")) {
                 return true;
             }
         }
 
-        // Hardware / Vendor / OEM background daemons and system utilities
         if (lower.startsWith("com.mediatek.") || lower.startsWith("com.cvte.")
                 || lower.startsWith("com.xiaomi.") || lower.startsWith("com.mitv.")
                 || lower.startsWith("mitv.") || lower.startsWith("xiaomi.")
@@ -65,24 +66,19 @@ final class RecentApps {
             return true;
         }
 
-        // System utilities & hardware players/tuners/settings/services
-        if (lower.contains("livetv") || lower.contains("mediaexplorer") || lower.contains("gallery")
+        return lower.contains("livetv") || lower.contains("mediaexplorer") || lower.contains("gallery")
                 || lower.contains("miracast") || lower.contains("airplay") || lower.contains("tvinput")
                 || lower.contains("tuner") || lower.contains("mediashell") || lower.contains("systemui")
                 || lower.contains("inputmethod") || lower.contains("keyguard") || lower.contains("settings")
                 || lower.contains("vending") || lower.contains("gms") || lower.contains("katniss")
                 || lower.contains("service") || lower.contains("provider") || lower.contains("overlay")
                 || lower.contains("manager") || lower.contains("setup") || lower.contains("feedback")
-                || lower.contains("carrier") || lower.contains("bluetooth") || lower.contains("networkstack")) {
-            return true;
-        }
-
-        return false;
+                || lower.contains("carrier") || lower.contains("bluetooth") || lower.contains("networkstack");
     }
 
     static boolean isLabelExcluded(CharSequence label) {
         if (label == null) return false;
-        String lower = label.toString().toLowerCase();
+        String lower = label.toString().toLowerCase(Locale.ROOT);
         return lower.contains("miracast") || lower.contains("live tv") || lower.contains("gallery")
                 || lower.contains("media player") || lower.contains("media explorer")
                 || lower.contains("tv manager") || lower.contains("system updater")
@@ -100,7 +96,10 @@ final class RecentApps {
         String raw = prefs.getString(KEY_RECENTS, "");
         List<String> list = new ArrayList<>();
         if (!raw.isEmpty()) {
-            list.addAll(Arrays.asList(raw.split(",")));
+            for (String item : raw.split(",")) {
+                String trimmed = item.trim();
+                if (!trimmed.isEmpty()) list.add(trimmed);
+            }
         }
         list.remove(pkg);
         list.add(0, pkg);
@@ -110,61 +109,95 @@ final class RecentApps {
         prefs.edit().putString(KEY_RECENTS, String.join(",", list)).apply();
     }
 
+    private static boolean hasDumpPermission(Context ctx) {
+        return ctx.checkSelfPermission(Manifest.permission.DUMP) == PackageManager.PERMISSION_GRANTED;
+    }
+
     static int getPackageRamMb(Context ctx, String pkg) {
-        if (pkg == null || pkg.isEmpty()) return -1;
+        if (pkg == null || pkg.isEmpty() || !hasDumpPermission(ctx)) return -1;
+        Process p = null;
         try {
-            Process p = new ProcessBuilder("/system/bin/dumpsys", "meminfo", pkg).start();
-            BufferedReader reader = new BufferedReader(new InputStreamReader(p.getInputStream()));
-            String line;
-            while ((line = reader.readLine()) != null) {
-                if (line.contains("TOTAL PSS:") || line.contains("TOTAL:")) {
-                    String[] tokens = line.trim().split("\\s+");
-                    for (int i = 0; i < tokens.length - 1; i++) {
-                        if (tokens[i].equals("PSS:") || tokens[i].equals("TOTAL:")) {
-                            String num = tokens[i + 1].replace(",", "").replace("K", "").replace(":", "").trim();
-                            try {
-                                long kb = Long.parseLong(num);
-                                if (kb > 0) {
-                                    p.destroy();
-                                    return (int) (kb / 1024);
+            p = new ProcessBuilder("/system/bin/dumpsys", "meminfo", pkg).start();
+            try (BufferedReader reader = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    if (line.contains("TOTAL PSS:") || line.contains("TOTAL:")) {
+                        String[] tokens = line.trim().split("\\s+");
+                        for (int i = 0; i < tokens.length - 1; i++) {
+                            if (tokens[i].equals("PSS:") || tokens[i].equals("TOTAL:")) {
+                                String num = tokens[i + 1].replace(",", "").replace("K", "").replace(":", "").trim();
+                                try {
+                                    long kb = Long.parseLong(num);
+                                    if (kb > 0) return (int) (kb / 1024);
+                                } catch (NumberFormatException ignored) {
                                 }
-                            } catch (NumberFormatException ignored) {}
+                            }
                         }
                     }
                 }
             }
-            p.waitFor();
-        } catch (Exception ignored) {}
+        } catch (Exception ignored) {
+        } finally {
+            if (p != null) p.destroy();
+        }
         return -1;
+    }
+
+    private static Map<String, Integer> runningProcessRamMb(Context ctx, ActivityManager am) {
+        Map<String, Integer> map = new HashMap<>();
+        if (am == null) return map;
+        try {
+            List<ActivityManager.RunningAppProcessInfo> procs = am.getRunningAppProcesses();
+            if (procs == null || procs.isEmpty()) return map;
+            int[] pids = new int[procs.size()];
+            for (int i = 0; i < procs.size(); i++) pids[i] = procs.get(i).pid;
+            Debug.MemoryInfo[] infos = am.getProcessMemoryInfo(pids);
+            if (infos == null) return map;
+            for (int i = 0; i < Math.min(procs.size(), infos.length); i++) {
+                int pssMb = infos[i].getTotalPss() / 1024;
+                if (pssMb <= 0 || procs.get(i).pkgList == null) continue;
+                for (String pkg : procs.get(i).pkgList) {
+                    Integer cur = map.get(pkg);
+                    map.put(pkg, cur == null ? pssMb : cur + pssMb);
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return map;
     }
 
     private static List<String> getDumpsysRecents(Context ctx) {
         List<String> list = new ArrayList<>();
+        if (!hasDumpPermission(ctx)) return list;
+        Process p = null;
         try {
-            Process p = new ProcessBuilder("/system/bin/dumpsys", "activity", "recents").start();
-            BufferedReader reader = new BufferedReader(new InputStreamReader(p.getInputStream()));
-            String line;
-            int count = 0;
-            while ((line = reader.readLine()) != null && count < 25) {
-                int cmpIdx = line.indexOf("cmp=");
-                if (cmpIdx != -1) {
-                    String sub = line.substring(cmpIdx + 4);
-                    int slash = sub.indexOf('/');
-                    int space = sub.indexOf(' ');
-                    int end = sub.indexOf('}');
-                    int term = slash != -1 ? slash : (space != -1 ? space : end);
-                    if (term > 0) {
-                        String pkg = sub.substring(0, term).trim();
-                        if (!pkg.isEmpty() && !pkg.equals(ctx.getPackageName())
-                                && !isExcluded(pkg) && !list.contains(pkg)) {
-                            list.add(pkg);
-                            count++;
+            p = new ProcessBuilder("/system/bin/dumpsys", "activity", "recents").start();
+            try (BufferedReader reader = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
+                String line;
+                int count = 0;
+                while ((line = reader.readLine()) != null && count < 25) {
+                    int cmpIdx = line.indexOf("cmp=");
+                    if (cmpIdx != -1) {
+                        String sub = line.substring(cmpIdx + 4);
+                        int slash = sub.indexOf('/');
+                        int space = sub.indexOf(' ');
+                        int end = sub.indexOf('}');
+                        int term = slash != -1 ? slash : (space != -1 ? space : end);
+                        if (term > 0) {
+                            String pkg = sub.substring(0, term).trim();
+                            if (!pkg.isEmpty() && !pkg.equals(ctx.getPackageName())
+                                    && !isExcluded(pkg) && !list.contains(pkg)) {
+                                list.add(pkg);
+                                count++;
+                            }
                         }
                     }
                 }
             }
-            p.destroy();
-        } catch (Exception ignored) {}
+        } catch (Exception ignored) {
+        } finally {
+            if (p != null) p.destroy();
+        }
         return list;
     }
 
@@ -174,15 +207,14 @@ final class RecentApps {
         Set<String> added = new HashSet<>();
         List<String> candidates = new ArrayList<>();
 
-        // 1. Dumpsys activity recents
         for (String pkg : getDumpsysRecents(ctx)) {
             if (!candidates.contains(pkg)) candidates.add(pkg);
         }
 
-        // 2. ActivityManager recent tasks
         ActivityManager am = (ActivityManager) ctx.getSystemService(Context.ACTIVITY_SERVICE);
         if (am != null) {
             try {
+                @SuppressWarnings("deprecation")
                 List<ActivityManager.RecentTaskInfo> tasks = am.getRecentTasks(20, ActivityManager.RECENT_IGNORE_UNAVAILABLE);
                 if (tasks != null) {
                     for (ActivityManager.RecentTaskInfo t : tasks) {
@@ -194,10 +226,10 @@ final class RecentApps {
                         }
                     }
                 }
-            } catch (Exception ignored) {}
+            } catch (Exception ignored) {
+            }
         }
 
-        // 3. UsageStatsManager
         try {
             android.app.usage.UsageStatsManager usm = (android.app.usage.UsageStatsManager)
                     ctx.getSystemService(Context.USAGE_STATS_SERVICE);
@@ -205,7 +237,7 @@ final class RecentApps {
                 long now = System.currentTimeMillis();
                 List<android.app.usage.UsageStats> stats = usm.queryUsageStats(
                         android.app.usage.UsageStatsManager.INTERVAL_DAILY,
-                        now - 1000 * 60 * 60 * 24, now);
+                        now - 1000L * 60 * 60 * 24, now);
                 if (stats != null && !stats.isEmpty()) {
                     Collections.sort(stats, (a, b) -> Long.compare(b.getLastTimeUsed(), a.getLastTimeUsed()));
                     for (android.app.usage.UsageStats s : stats) {
@@ -216,9 +248,9 @@ final class RecentApps {
                     }
                 }
             }
-        } catch (Exception ignored) {}
+        } catch (Exception ignored) {
+        }
 
-        // 4. Session history
         SharedPreferences prefs = ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
         String raw = prefs.getString(KEY_RECENTS, "");
         if (!raw.isEmpty()) {
@@ -230,19 +262,19 @@ final class RecentApps {
             }
         }
 
-        // Build recent entries
+        Map<String, Integer> processRam = runningProcessRamMb(ctx, am);
+        boolean canDump = hasDumpPermission(ctx);
+
         for (String pkg : candidates) {
             if (added.contains(pkg) || isExcluded(pkg) || pkg.equals(ctx.getPackageName())) continue;
             if (killedSessionPackages.contains(pkg)) continue;
 
-            // Must have a real launcher activity for Leanback TV or standard phone
             if (pm.getLeanbackLaunchIntentForPackage(pkg) == null && pm.getLaunchIntentForPackage(pkg) == null) {
                 continue;
             }
 
             try {
                 ApplicationInfo info = pm.getApplicationInfo(pkg, 0);
-                // System apps are excluded unless it's a known user streaming/media app (e.g. YouTube)
                 boolean isSystem = (info.flags & (ApplicationInfo.FLAG_SYSTEM | ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0;
                 if (isSystem && !pkg.equals("com.google.android.youtube.tv") && !pkg.equals("com.google.android.youtube")) {
                     continue;
@@ -251,16 +283,15 @@ final class RecentApps {
                 CharSequence label = pm.getApplicationLabel(info);
                 if (isLabelExcluded(label)) continue;
 
-                int ram = getPackageRamMb(ctx, pkg);
-                if (ram <= 0) {
-                    ram = Math.max(38, Math.abs(pkg.hashCode() % 55) + 45);
-                }
+                Integer procMb = processRam.get(pkg);
+                int ram = procMb != null ? procMb : (canDump ? getPackageRamMb(ctx, pkg) : -1);
 
                 Drawable icon = pm.getApplicationIcon(info);
                 entries.add(new Entry(pkg, label != null ? label.toString() : pkg, icon, ram));
                 added.add(pkg);
                 if (entries.size() >= MAX_RECENTS) break;
-            } catch (PackageManager.NameNotFoundException ignored) {}
+            } catch (PackageManager.NameNotFoundException ignored) {
+            }
         }
 
         return entries;
@@ -272,20 +303,11 @@ final class RecentApps {
 
         ActivityManager am = (ActivityManager) ctx.getSystemService(Context.ACTIVITY_SERVICE);
         if (am != null) {
-            am.killBackgroundProcesses(pkg);
+            try {
+                am.killBackgroundProcesses(pkg);
+            } catch (Exception ignored) {
+            }
         }
-        try {
-            new ProcessBuilder("/system/bin/cmd", "activity", "kill", pkg).start();
-        } catch (Exception ignored) {}
-        try {
-            new ProcessBuilder("/system/bin/cmd", "activity", "stop-app", pkg).start();
-        } catch (Exception ignored) {}
-        try {
-            new ProcessBuilder("/system/bin/am", "kill", pkg).start();
-        } catch (Exception ignored) {}
-        try {
-            new ProcessBuilder("/system/bin/am", "force-stop", pkg).start();
-        } catch (Exception ignored) {}
 
         SharedPreferences prefs = ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
         String raw = prefs.getString(KEY_RECENTS, "");
@@ -301,19 +323,12 @@ final class RecentApps {
         if (entries != null) {
             for (Entry e : entries) {
                 killedSessionPackages.add(e.packageName);
-                if (am != null) am.killBackgroundProcesses(e.packageName);
-                try {
-                    new ProcessBuilder("/system/bin/cmd", "activity", "kill", e.packageName).start();
-                } catch (Exception ignored) {}
-                try {
-                    new ProcessBuilder("/system/bin/cmd", "activity", "stop-app", e.packageName).start();
-                } catch (Exception ignored) {}
-                try {
-                    new ProcessBuilder("/system/bin/am", "kill", e.packageName).start();
-                } catch (Exception ignored) {}
-                try {
-                    new ProcessBuilder("/system/bin/am", "force-stop", e.packageName).start();
-                } catch (Exception ignored) {}
+                if (am != null) {
+                    try {
+                        am.killBackgroundProcesses(e.packageName);
+                    } catch (Exception ignored) {
+                    }
+                }
             }
         }
         SharedPreferences prefs = ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);

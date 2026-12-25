@@ -12,15 +12,21 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * Task switcher and memory cleaner: displays recent applications in Leanback glass cards,
- * allowing instant app switching and 1-click background task termination to reclaim RAM.
+ * loading entries and executing kills off the main thread for snappy TV navigation.
  */
 public final class RecentsActivity extends Activity {
 
+    private final ExecutorService executor = Executors.newSingleThreadExecutor();
+    private final List<RecentApps.Entry> currentEntries = new ArrayList<>();
     private TextView ramStats;
+    private final Runnable refreshRamRunnable = this::updateRamStats;
     private LinearLayout container;
     private View emptyText;
     private View btnClearAll;
@@ -33,29 +39,48 @@ public final class RecentsActivity extends Activity {
         View scrim = findViewById(R.id.recentsScrim);
         scrim.setOnClickListener(v -> finish());
         int panelOpacity = getSharedPreferences(Config.SETTINGS_NAME, MODE_PRIVATE).getInt("panel_opacity", 75);
-        int alpha = Math.max(0, Math.min(255, (panelOpacity * 255) / 100));
-        scrim.setBackgroundColor((alpha << 24) | 0x080C14);
+        scrim.setBackgroundColor(LauncherSettingsActivity.getScrimColor(panelOpacity));
         ramStats = findViewById(R.id.recentsRamStats);
         container = findViewById(R.id.recentsContainer);
         emptyText = findViewById(R.id.emptyRecentsText);
         btnClearAll = findViewById(R.id.btnClearAll);
+        boolean touchControls = getResources().getBoolean(R.bool.touch_controls);
+        View btnClose = findViewById(R.id.btnCloseRecents);
+        if (btnClose != null) {
+            btnClose.setVisibility(touchControls ? View.VISIBLE : View.GONE);
+            btnClose.setOnClickListener(v -> finish());
+        }
+        TextView hint = findViewById(R.id.recentsHint);
+        if (hint != null && touchControls) {
+            hint.setText(R.string.touch_recents_hint);
+        }
 
         btnClearAll.setOnClickListener(v -> {
-            RecentApps.killAll(this, RecentApps.getRecentEntries(this));
+            List<RecentApps.Entry> snapshot = new ArrayList<>(currentEntries);
+            currentEntries.clear();
             container.removeAllViews();
             emptyText.setVisibility(View.VISIBLE);
             btnClearAll.setVisibility(View.GONE);
-            updateRamStats();
-            v.postDelayed(this::updateRamStats, 400);
-            v.postDelayed(this::updateRamStats, 1000);
-            Toast.makeText(this, R.string.all_tasks_killed, Toast.LENGTH_SHORT).show();
+            executor.execute(() -> {
+                RecentApps.killAll(getApplicationContext(), snapshot);
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    updateRamStats();
+                    if (ramStats != null) {
+                        ramStats.postDelayed(refreshRamRunnable, 400);
+                        ramStats.postDelayed(refreshRamRunnable, 1000);
+                    }
+                    Toast.makeText(this, R.string.all_tasks_killed, Toast.LENGTH_SHORT).show();
+                });
+            });
         });
 
-        populateRecents();
         updateRamStats();
+        loadRecentsAsync();
     }
 
     private void updateRamStats() {
+        if (isFinishing() || isDestroyed() || ramStats == null) return;
         ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
         if (am != null) {
             ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
@@ -66,9 +91,21 @@ public final class RecentsActivity extends Activity {
         }
     }
 
-    private void populateRecents() {
+    private void loadRecentsAsync() {
+        final Context appCtx = getApplicationContext();
+        executor.execute(() -> {
+            List<RecentApps.Entry> entries = RecentApps.getRecentEntries(appCtx);
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                renderRecents(entries);
+            });
+        });
+    }
+
+    private void renderRecents(List<RecentApps.Entry> entries) {
+        currentEntries.clear();
+        currentEntries.addAll(entries);
         container.removeAllViews();
-        List<RecentApps.Entry> entries = RecentApps.getRecentEntries(this);
         if (entries.isEmpty()) {
             emptyText.setVisibility(View.VISIBLE);
             if (btnClearAll != null) btnClearAll.setVisibility(View.GONE);
@@ -91,14 +128,12 @@ public final class RecentsActivity extends Activity {
                 }
             }
 
-            // Click / OK: Switch to app
             card.setOnClickListener(v -> {
-                Intent launch = getPackageManager().getLeanbackLaunchIntentForPackage(entry.packageName);
-                if (launch == null) launch = getPackageManager().getLaunchIntentForPackage(entry.packageName);
+                Intent launch = RemoteKeys.launchIntentForPackage(getPackageManager(), entry.packageName);
                 if (launch != null) {
                     finish();
                     try {
-                        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
                         startActivity(launch);
                     } catch (Exception e) {
                         Toast.makeText(this, R.string.not_available, Toast.LENGTH_SHORT).show();
@@ -106,7 +141,6 @@ public final class RecentsActivity extends Activity {
                 }
             });
 
-            // DPAD_UP: Kill app
             card.setOnKeyListener((v, keyCode, event) -> {
                 if (event.getAction() == KeyEvent.ACTION_DOWN && keyCode == KeyEvent.KEYCODE_DPAD_UP) {
                     killCard(card, entry);
@@ -114,9 +148,6 @@ public final class RecentsActivity extends Activity {
                 }
                 return false;
             });
-
-            // Click on kill button
-            card.findViewById(R.id.btnKillApp).setOnClickListener(v -> killCard(card, entry));
 
             container.addView(card);
         }
@@ -127,8 +158,11 @@ public final class RecentsActivity extends Activity {
     }
 
     private void killCard(View card, RecentApps.Entry entry) {
-        RecentApps.kill(this, entry.packageName);
+        currentEntries.remove(entry);
+        final Context appCtx = getApplicationContext();
+        executor.execute(() -> RecentApps.kill(appCtx, entry.packageName));
         card.animate().alpha(0f).translationY(-40f).setDuration(180).withEndAction(() -> {
+            if (isFinishing() || isDestroyed()) return;
             container.removeView(card);
             if (container.getChildCount() == 0) {
                 emptyText.setVisibility(View.VISIBLE);
@@ -138,8 +172,8 @@ public final class RecentsActivity extends Activity {
             }
             updateRamStats();
             if (ramStats != null) {
-                ramStats.postDelayed(this::updateRamStats, 400);
-                ramStats.postDelayed(this::updateRamStats, 1000);
+                ramStats.postDelayed(refreshRamRunnable, 400);
+                ramStats.postDelayed(refreshRamRunnable, 1000);
             }
         }).start();
         Toast.makeText(this, getString(R.string.task_killed, entry.label), Toast.LENGTH_SHORT).show();
@@ -150,5 +184,12 @@ public final class RecentsActivity extends Activity {
         super.onPause();
         finish();
         overridePendingTransition(0, 0);
+    }
+
+    @Override
+    protected void onDestroy() {
+        executor.shutdownNow();
+        if (ramStats != null) ramStats.removeCallbacks(refreshRamRunnable);
+        super.onDestroy();
     }
 }

@@ -3,8 +3,10 @@
     android:id="@+id/settingsRoot"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="#BF080C14"
-    android:fillViewport="true">
+    android:background="#EA080C14"
+    android:descendantFocusability="afterDescendants"
+    android:fillViewport="true"
+    android:focusable="false">
 
     <LinearLayout
         android:layout_width="match_parent"
@@ -16,13 +18,27 @@
         android:paddingBottom="52dp">
 
         <!-- Screen Header -->
-        <TextView
+        <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="@string/launcher_settings"
-            android:textColor="#FFFFFFFF"
-            android:textSize="32sp"
-            android:fontFamily="@string/font_medium" />
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <TextView
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="@string/launcher_settings"
+                android:textColor="#FFFFFFFF"
+                android:textSize="32sp"
+                android:fontFamily="@string/font_medium" />
+
+            <TextView
+                android:id="@+id/btnBackSettings"
+                style="@style/TopButton"
+                android:text="@string/touch_back"
+                android:visibility="gone" />
+        </LinearLayout>
 
         <TextView
             style="@style/SettingsSubTitle"
@@ -246,6 +262,10 @@
                 android:layout_marginTop="10dp" />
 
             <TextView
+                style="@style/SettingsHint"
+                android:text="@string/screen_blanker_hint" />
+
+            <TextView
                 android:id="@+id/doubleHomeSaverChoice"
                 style="@style/SettingsRow"
                 android:layout_marginTop="10dp" />
@@ -265,6 +285,11 @@
                 android:text="@string/remap_buttons_label"
                 android:textColor="#FFFFFFFF"
                 android:textSize="20sp" />
+
+            <TextView
+                android:id="@+id/remapYoutubeChoice"
+                style="@style/SettingsRow"
+                android:layout_marginTop="10dp" />
 
             <TextView
                 android:id="@+id/remapNetflixChoice"
@@ -295,6 +320,15 @@
                 android:id="@+id/recentAppsTriggerChoice"
                 style="@style/SettingsRow"
                 android:layout_marginTop="10dp" />
+
+            <TextView
+                android:id="@+id/keyHelperChoice"
+                style="@style/SettingsRow"
+                android:layout_marginTop="10dp" />
+
+            <TextView
+                style="@style/SettingsHint"
+                android:text="@string/key_helpers_hint" />
         </LinearLayout>
 
         <!-- CARD 6: SYSTEM & THEME -->

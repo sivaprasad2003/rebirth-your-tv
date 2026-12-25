@@ -2,6 +2,7 @@ package com.gathin.tvhome;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.content.res.AssetManager;
 import android.content.res.Resources;
 import android.graphics.Color;
 import android.os.Environment;
@@ -23,6 +24,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
@@ -39,9 +41,12 @@ final class Config {
     private static final String TAG = "TvHome.Config";
     static final String FILE_NAME = "config.json";
     static final String WALLPAPER_NAME = "wallpaper.jpg";
+    static final String CUSTOM_WALLPAPER_NAME = "custom_wallpaper";
     static final String SETTINGS_NAME = "launcher_settings";
     static final String ROWS_BELOW_DOCK_KEY = "rows_below_dock";
     static final String WALLPAPER_CHOICE_KEY = "wallpaper_choice";
+    static final String WALLPAPER_CHOICE_CUSTOM = "custom";
+    static final String WALLPAPER_CUSTOM_LABEL_KEY = "wallpaper_custom_label";
     static final String DOCK_OPACITY_KEY = "dock_opacity";
     /**
      * Counts the changes made in Launcher settings. Home remembers the count it was built with and rebuilds on
@@ -215,6 +220,9 @@ final class Config {
     final boolean doubleHomeSaver;
     final boolean adaptiveWallpaper;
     final int clockStyle;
+    final int panelOpacity;
+    final int recentAppsTrigger;
+    final String wallpaperAsset;
 
     private Config(List<String> dockApps, boolean fillDock, List<String> hiddenApps, List<String> libraryApps, String liveTvPackage,
                    String liveTvAction, String liveTvInputId, Map<String, String> launchActions, Map<String, String> appLabels,
@@ -229,7 +237,8 @@ final class Config {
                    List<RaceWeekend.Race> raceCalendar, boolean cinematicHome, boolean ambientGlow, boolean appGlow, boolean fadeRows, int homeIdleClockMinutes,
                    boolean keyFilter, boolean dockGlass, String glowStyle, boolean wallpaperCaptions,
                    boolean handleViewInputs, boolean tileMenu, boolean dockEvenPadding, boolean cinematicDots, boolean cinematicWhiteFocus, boolean wifiStatusColor, int cinematicScrim, int cinematicArt,
-                   Map<String, Set<String>> wallpaperMoods, boolean turboMotion, int clockStyle, boolean oledMode, boolean screenBlanker, boolean doubleHomeSaver, boolean adaptiveWallpaper) {
+                   Map<String, Set<String>> wallpaperMoods, boolean turboMotion, int clockStyle, boolean oledMode, boolean screenBlanker, boolean doubleHomeSaver, boolean adaptiveWallpaper,
+                   int panelOpacity, int recentAppsTrigger, String wallpaperAsset) {
         this.handleViewInputs = handleViewInputs;
         this.tileMenu = tileMenu;
         this.inputKeycodes = inputKeycodes;
@@ -319,6 +328,34 @@ final class Config {
         this.doubleHomeSaver = doubleHomeSaver;
         this.adaptiveWallpaper = adaptiveWallpaper;
         this.clockStyle = clockStyle;
+        this.panelOpacity = panelOpacity;
+        this.recentAppsTrigger = recentAppsTrigger;
+        this.wallpaperAsset = wallpaperAsset;
+    }
+
+    /** Finds the bundled wallpaper file inside launcher assets/, preferring wallpaper.jpg. */
+    static String findAssetWallpaper(AssetManager assets) {
+        if (assets == null) return null;
+        try (InputStream in = assets.open(WALLPAPER_NAME)) {
+            if (in != null) return WALLPAPER_NAME;
+        } catch (IOException ignored) {
+        }
+        for (String dir : new String[]{"", "wallpapers", "wallpaper"}) {
+            try {
+                String[] entries = assets.list(dir);
+                if (entries == null || entries.length == 0) continue;
+                Arrays.sort(entries);
+                for (String entry : entries) {
+                    String lower = entry.toLowerCase(Locale.ROOT);
+                    if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")
+                            || lower.endsWith(".png") || lower.endsWith(".webp")) {
+                        return dir.isEmpty() ? entry : dir + "/" + entry;
+                    }
+                }
+            } catch (IOException ignored) {
+            }
+        }
+        return null;
     }
 
     /** A known glow_style, or radial (the default) for anything else. */
@@ -519,56 +556,44 @@ final class Config {
         boolean screenBlanker = choices.getBoolean("screen_blanker", false);
         boolean doubleHomeSaver = choices.getBoolean("double_home_saver", true);
         boolean adaptiveWallpaper = choices.getBoolean("adaptive_wallpaper", false);
+        int panelOpacity = choices.getInt("panel_opacity", 75);
+        int recentAppsTrigger = choices.getInt("recent_apps_trigger", 0);
         int chosenIdle = choices.getInt("home_idle_clock_minutes", idleClockMinutes);
         if (chosenIdle >= 0 && chosenIdle <= 1440) idleClockMinutes = chosenIdle;
+        appKeys = applyButtonRemap(appKeys, choices, "remap_youtube", new int[]{190});
         appKeys = applyButtonRemap(appKeys, choices, "remap_netflix", new int[]{191});
         appKeys = applyButtonRemap(appKeys, choices, "remap_prime", new int[]{195});
-        appKeys = applyButtonRemap(appKeys, choices, "remap_hotstar", new int[]{192, 193});
+        appKeys = applyButtonRemap(appKeys, choices, "remap_hotstar",
+                recentAppsTrigger == 0 ? new int[]{193} : new int[]{192, 193});
         appKeys = applyButtonRemap(appKeys, choices, "remap_sonyliv", new int[]{194, 202});
         appKeys = applyButtonRemap(appKeys, choices, "remap_livetv", new int[]{170, 351});
         String chosenLiveTv = choices.getString("remap_livetv", null);
         if (chosenLiveTv != null && !chosenLiveTv.isEmpty() && !"none".equals(chosenLiveTv)) {
             liveTv = chosenLiveTv;
         }
-        File wallpaper = dir != null ? new File(dir, WALLPAPER_NAME) : null;
-        if (wallpaper != null && !(wallpaper.isFile() && wallpaper.length() > 0)) wallpaper = null;
-        // A theme can also switch the wallpaper off while the file is still there.
-        boolean wallpaperEnabled = json == null || bool(json, "wallpaper", true);
-        if (!wallpaperEnabled) wallpaper = null;
-        int rotationMinutes = json == null ? 0 : integer(json, "wallpaper_rotation_minutes", 0, 0, 1440);
+        // Support custom picture picked from TV alongside the bundled assets/wallpaper.jpg default.
+        File internalCopy = new File(ctx.getFilesDir(), WALLPAPER_NAME);
+        if (internalCopy.exists()) internalCopy.delete();
+        File customFile = new File(ctx.getFilesDir(), CUSTOM_WALLPAPER_NAME);
+        String wallpaperChoice = choices.getString(WALLPAPER_CHOICE_KEY, null);
+        boolean useCustom = !oledMode && WALLPAPER_CHOICE_CUSTOM.equals(wallpaperChoice)
+                && customFile.isFile() && customFile.length() > 0;
+        if (!useCustom && wallpaperChoice != null) {
+            choices.edit().remove(WALLPAPER_CHOICE_KEY).remove(WALLPAPER_CUSTOM_LABEL_KEY).apply();
+        }
+        String wallpaperAsset = oledMode || useCustom ? null : findAssetWallpaper(ctx.getAssets());
+        List<File> wallpapers = useCustom ? Collections.singletonList(customFile) : Collections.emptyList();
+        File wallpaper = useCustom ? customFile : null;
+        boolean wallpaperEnabled = !oledMode && (useCustom || wallpaperAsset != null);
+        int rotationMinutes = 0;
         int wallpaperDim = json == null ? 0 : integer(json, "wallpaper_dim", 0, 0, 90);
         int dockOpacity = json == null ? 100 : integer(json, "dock_opacity", 100, 30, 100);
         dockOpacity = chosenDockOpacity(choices.getInt(DOCK_OPACITY_KEY, -1), dockOpacity);
-        String wallpaperOrder = json == null ? WallpaperRotation.ORDER_SHUFFLE
-                : string(json, "wallpaper_order", WallpaperRotation.ORDER_SHUFFLE);
-        // An unknown order must not silently change how an existing collection rotates.
-        if (!WallpaperRotation.validOrder(wallpaperOrder)) wallpaperOrder = WallpaperRotation.ORDER_SHUFFLE;
-        List<File> wallpapers = new ArrayList<>();
-        if (rotationMinutes > 0 && dir != null && wallpaperEnabled) {
-            wallpapers.addAll(WallpaperRotation.images(new File(dir, "wallpapers")));
-        }
-        if (wallpapers.isEmpty() && wallpaper != null) wallpapers.add(wallpaper);
-        // An on-TV wallpaper pick overrides the theme: a filename from the wallpapers/
-        // collection, or "none". Unset means the theme decides (off by default).
-        String wallpaperChoice = choices.getString(WALLPAPER_CHOICE_KEY, null);
-        List<File> chosen = WallpaperRotation.chosen(dir == null ? Collections.emptyList()
-                : WallpaperRotation.images(new File(dir, "wallpapers")), wallpaper, wallpaperChoice);
-        if (chosen != null) {
-            wallpapers.clear();
-            wallpapers.addAll(chosen);
-            wallpaper = chosen.isEmpty() ? null : chosen.get(0);
-            wallpaperEnabled = !chosen.isEmpty();
-        }
-        File internalCopy = new File(ctx.getFilesDir(), WALLPAPER_NAME);
-        if ((wallpaper == null || wallpapers.isEmpty()) && !"none".equals(wallpaperChoice)) {
-            if (internalCopy.isFile() && internalCopy.length() > 0) {
-                wallpaper = internalCopy;
-                if (wallpapers.isEmpty()) wallpapers.add(internalCopy);
-                wallpaperEnabled = true;
-            }
-        }
-        if (wallpaper != null && wallpaper.isFile() && !ctx.getFilesDir().equals(wallpaper.getParentFile())) {
-            syncWallpaperCopy(wallpaper, internalCopy);
+        String wallpaperOrder = WallpaperRotation.ORDER_SHUFFLE;
+        wallpaperCaptions = false;
+        wallpaperMoods = Collections.emptyMap();
+        if (oledMode || useCustom || wallpaperAsset != null) {
+            skyIntensity = 0;
         }
         // A festive skin comes only from a theme; config.xml has no festival.
         Festival festival = json == null ? Festival.NONE : Festival.parse(string(json, "festival", ""),
@@ -586,11 +611,11 @@ final class Config {
                 packageMap(appBanners), panelService,
                 panelAction, panelExtra, coocaaSources, inputAction, inputUriScheme,
                 Math.max(1, columns), Math.max(0, rowsBelow), animations, advancedEffects,
-                shamsi, greetingName, weatherInfo, moduleCards, reducedMotion, bootToLiveTv, dockTitle, dockRow, topMenu, launcherSettingsButton, reorderButton, showNetworkPill, showInputsPill, showBluetoothPill, iconOnlyButtons, iconOnlyInputs, iconOnlySettings, libraryButton, wifiLabelWidth, alwaysShowNames, wallpaperTrueColor, focusOvershoot, vpn, homeSettings, showStats, library, librarySelection, background,
-                Math.max(0, Math.min(100, skyIntensity)), settingsKeycodes, settingsKeyPanel, restoreKeyServices, wallpaperEnabled, wallpaper,
+                shamsi, greetingName, weatherInfo, moduleCards, reducedMotion, bootToLiveTv, dockTitle, dockRow, topMenu, launcherSettingsButton, reorderButton, showNetworkPill, showInputsPill, showBluetoothPill, iconOnlyButtons, iconOnlyInputs, iconOnlySettings, libraryButton, wifiLabelWidth, alwaysShowNames, wallpaperTrueColor, focusOvershoot, vpn, homeSettings, showStats, library, librarySelection, oledMode ? 0xFF000000 : background,
+                Math.max(0, Math.min(100, oledMode ? 0 : skyIntensity)), settingsKeycodes, settingsKeyPanel, restoreKeyServices, wallpaperEnabled, wallpaper,
                 wallpapers, rotationMinutes, wallpaperDim, dockOpacity, wallpaperOrder, applied,
                 festival, inputKeycodes, appKeys, stockHomeRedirect, json == null ? Collections.emptyList() : raceCalendar(json), cinematic, ambientGlow, appGlow, fadeRows,
-                Math.max(0, idleClockMinutes), keyFilter, dockGlass, glowStyle, wallpaperCaptions, handleViewInputs, tileMenu, dockEvenPadding, cinematicDots, cinematicWhiteFocus, wifiStatusColor, cinematicScrim, cinematicArt, wallpaperMoods, turboMotion, clockStyle, oledMode, screenBlanker, doubleHomeSaver, adaptiveWallpaper);
+                Math.max(0, idleClockMinutes), keyFilter, dockGlass, glowStyle, wallpaperCaptions, handleViewInputs, tileMenu, dockEvenPadding, cinematicDots, cinematicWhiteFocus, wifiStatusColor, cinematicScrim, cinematicArt, wallpaperMoods, turboMotion, clockStyle, oledMode, screenBlanker, doubleHomeSaver, adaptiveWallpaper, panelOpacity, recentAppsTrigger, wallpaperAsset);
     }
 
     /**
@@ -674,8 +699,11 @@ final class Config {
             if (!"absent:absent".equals(signature) && !signature.startsWith("absent:")) {
                 choices.edit().remove("columns").remove("animations").remove("advanced_effects")
                         .remove(ROWS_BELOW_DOCK_KEY).remove(WALLPAPER_CHOICE_KEY).remove(DOCK_OPACITY_KEY)
-                    .remove("remap_netflix").remove("remap_prime").remove("remap_hotstar")
-                    .remove("remap_sonyliv").remove("remap_livetv").remove("home_idle_clock_minutes").remove("turbo_motion").remove("clock_style").remove("oled_mode").remove("screen_blanker").remove("double_home_saver")
+                    .remove("remap_youtube").remove("remap_netflix").remove("remap_prime").remove("remap_hotstar")
+                    .remove("remap_sonyliv").remove("remap_livetv").remove("recent_apps_trigger")
+                    .remove("home_idle_clock_minutes").remove("turbo_motion").remove("clock_style")
+                    .remove("oled_mode").remove("screen_blanker").remove("double_home_saver")
+                    .remove("adaptive_wallpaper").remove("panel_opacity")
                         .putString(THEME_SIGNATURE_KEY, signature).commit();
             } else {
                 choices.edit().putString(THEME_SIGNATURE_KEY, signature).commit();

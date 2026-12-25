@@ -5,6 +5,7 @@ import android.accessibilityservice.AccessibilityServiceInfo;
 import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.media.tv.TvContract;
 import android.view.KeyEvent;
 
@@ -16,18 +17,22 @@ import java.util.Map;
 import java.util.function.ToIntFunction;
 
 /**
- * Remote buttons that only the stock launcher answered, for InputKeyService and HomeKeyService: app_keys
- * (config.xml or a theme) maps a keycode to the app it opens, as "190:com.google.android.youtube.tv" or
- * "KEYCODE_BUTTON_3:com.google.android.youtube.tv", or a scancode as "scan:490:com.wbd.hbomax". A "hold:"
- * prefix makes an entry the long-press action instead: "hold:KEYCODE_BUTTON_8:org.xbmc.kodi" opens Kodi when
- * that button is held for HOLD_MS, while the unprefixed entry still opens on a tap; "hold:scan:490:..." does
- * the same for a scancode. One set of maps for both services; whichever filters the key first consumes it.
- * A target of "input:<input id>" switches to that TV input (an HDMI port) instead of opening an app.
+ * Remote buttons that only the stock launcher answered, for InputKeyService, HomeKeyService, and
+ * MainActivity: app_keys (config.xml or a theme) maps a keycode to the app it opens, as
+ * "190:com.google.android.youtube.tv" or "KEYCODE_BUTTON_3:com.google.android.youtube.tv", or a scancode
+ * as "scan:490:com.wbd.hbomax". A "hold:" prefix makes an entry the long-press action instead.
  */
 final class RemoteKeys {
 
     /** How long a button is held before its "hold:" entry wins (Android's long-press timeout). */
     static final long HOLD_MS = 500;
+    private static final String YOUTUBE_TV_PKG = "com.google.android.youtube.tv";
+    private static final String[] YOUTUBE_FALLBACKS = {
+            "com.google.android.youtube",
+            "com.liskovsoft.smarttubetv.beta",
+            "com.teamsmart.videomanager.tv",
+            "com.liskovsoft.smarttubetv"
+    };
 
     private RemoteKeys() { }
 
@@ -40,11 +45,6 @@ final class RemoteKeys {
         return parseAppKeys(entries, KeyEvent::keyCodeFromString);
     }
 
-    /**
-     * keycode -> package. The key is a number or a KEYCODE_ name (resolved by {@code names}; 0, KEYCODE_UNKNOWN,
-     * means it isn't one). Entries without a colon, with an unknown key or with no package are skipped; for a
-     * keycode listed twice the last entry wins.
-     */
     static Map<Integer, String> parseAppKeys(Iterable<String> entries, ToIntFunction<String> names) {
         Map<Integer, String> keys = new HashMap<>();
         for (String entry : entries) {
@@ -56,7 +56,7 @@ final class RemoteKeys {
             if (key.matches("[0-9]{1,6}")) {
                 code = Integer.parseInt(key);
             } else if (key.matches("KEYCODE_[A-Z0-9_]+")) {
-                code = names.applyAsInt(key);   // keyCodeFromString takes digits only from API 29, names always
+                code = names.applyAsInt(key);
             } else {
                 continue;
             }
@@ -79,26 +79,22 @@ final class RemoteKeys {
     }
 
     /**
-     * Applies the key_filter choice (config.xml or a theme): when false the service drops
-     * FLAG_REQUEST_FILTER_KEY_EVENTS at runtime, so it stays enabled for nothing but stops filtering.
-     * Some firmware (TCL Google TV on Android 12) drops key auto-repeat once ANY service filters keys:
-     * long-pressing volume then steps once per press. Filtering can only be skipped while the service
-     * runs, since the flag is also declared in the manifest metadata.
+     * Applies key_filter dynamically so turning it on or off takes effect without restarting the service.
+     * Note: when false, removes FLAG_REQUEST_FILTER_KEY_EVENTS so Volume/DPAD repeat is unaffected on
+     * firmware where AccessibilityInputFilter drops held repeats.
      */
     static void applyKeyFilter(AccessibilityService service, boolean keyFilter) {
-        if (keyFilter) return;
         AccessibilityServiceInfo info = service.getServiceInfo();
         if (info == null) return;
-        info.flags &= ~AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS;
+        int targetFlags = keyFilter
+                ? (info.flags | AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS)
+                : (info.flags & ~AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS);
+        if (targetFlags == info.flags) return;
+        info.flags = targetFlags;
         service.setServiceInfo(info);
     }
 
-    /**
-     * scancode -> package, from the "scan:490:com.wbd.hbomax" entries of the same list. For remotes that send
-     * several app buttons as one keycode and tell them apart by scancode (Sony BRAVIA: YouTube, Prime Video and
-     * Disney+ are all keycode 196, scancodes 485, 490 and 491). Find it with `getevent -lt` while pressing the
-     * button: the EV_KEY code, in hex. Other entries are skipped; for a scancode listed twice the last entry wins.
-     */
+    /** scancode -> package from "scan:490:com.wbd.hbomax" entries. */
     static Map<Integer, String> parseAppScancodes(Iterable<String> entries) {
         Map<Integer, String> keys = new HashMap<>();
         for (String entry : entries) {
@@ -113,12 +109,11 @@ final class RemoteKeys {
         return keys;
     }
 
-    /** scancode -> package from the "hold:scan:..." entries; the rest reads as it does in parseAppScancodes. */
+    /** scancode -> package from "hold:scan:..." entries. */
     static Map<Integer, String> parseHoldAppScancodes(Iterable<String> entries) {
         return parseAppScancodes(holdEntries(entries));
     }
 
-    /** The entries with the "hold:" prefix removed, so the normal parsers can read them. */
     private static Iterable<String> holdEntries(Iterable<String> entries) {
         List<String> holds = new ArrayList<>();
         for (String entry : entries) {
@@ -129,9 +124,37 @@ final class RemoteKeys {
         return holds;
     }
 
+    /** Handles recent apps trigger shortcuts (PatchWall=0, LiveTV=2, Menu=3, Guide=4) without SharedPrefs I/O. */
+    static boolean handleRecentTrigger(Context ctx, KeyEvent event, int recentTrigger) {
+        int code = event.getKeyCode();
+        if (recentTrigger == 0 && (code == 192 || code == KeyEvent.KEYCODE_BUTTON_5)) {
+            if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+                openRecents(ctx);
+            }
+            return true;
+        }
+        if ((recentTrigger == 2 && (code == KeyEvent.KEYCODE_TV || code == 170))
+                || (recentTrigger == 3 && code == KeyEvent.KEYCODE_MENU)
+                || (recentTrigger == 4 && code == KeyEvent.KEYCODE_GUIDE)) {
+            if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) {
+                openRecents(ctx);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    static void openRecents(Context ctx) {
+        try {
+            ctx.startActivity(new Intent(ctx, RecentsActivity.class)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED));
+        } catch (Exception ignored) {
+        }
+    }
+
     /**
      * Consumes a key mapped by either list. On release it opens the hold app after HOLD_MS, otherwise the normal
-     * one; false means neither list has this key, so the caller can pass it on.
+     * one; false means neither list has this key, so the caller can pass it on untouched (preserving auto-repeat).
      */
     static boolean handle(Context ctx, KeyEvent event, String app, String holdApp) {
         if (app == null && holdApp == null) return false;
@@ -153,30 +176,45 @@ final class RemoteKeys {
         return id.isEmpty() ? null : id;
     }
 
-    /** Opens an app from a remote button: its TV entry if it has one, else its phone entry. An "input:<id>" target
-     *  switches to that TV input (an HDMI port) instead. */
+    static Intent launchIntentForPackage(PackageManager pm, String pkg) {
+        Intent open = pm.getLeanbackLaunchIntentForPackage(pkg);
+        if (open == null) open = pm.getLaunchIntentForPackage(pkg);
+        return open;
+    }
+
+    /** Opens an app or TV input from a remote button, falling back across YouTube TV variants when absent. */
     static void launch(Context ctx, String pkg) {
-        if (pkg == null) return;
+        if (pkg == null || pkg.isEmpty()) return;
         String inputId = inputId(pkg);
         if (inputId != null) {
-            // The same passthrough URI the Inputs menu opens, which the Live TV app handles.
             Intent view = new Intent(Intent.ACTION_VIEW)
                     .setDataAndType(TvContract.buildChannelUriForPassthroughInput(inputId),
                             "vnd.android.cursor.item/channel")
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             try {
                 ctx.startActivity(view);
-            } catch (ActivityNotFoundException ignored) {
+            } catch (ActivityNotFoundException | SecurityException ignored) {
             }
             return;
         }
-        Intent open = ctx.getPackageManager().getLeanbackLaunchIntentForPackage(pkg);
-        if (open == null) open = ctx.getPackageManager().getLaunchIntentForPackage(pkg);
+        PackageManager pm = ctx.getPackageManager();
+        String resolvedPkg = pkg;
+        Intent open = launchIntentForPackage(pm, pkg);
+        if (open == null && YOUTUBE_TV_PKG.equals(pkg)) {
+            for (String candidate : YOUTUBE_FALLBACKS) {
+                open = launchIntentForPackage(pm, candidate);
+                if (open != null) {
+                    resolvedPkg = candidate;
+                    break;
+                }
+            }
+        }
         if (open == null) return;
         try {
-            ctx.startActivity(open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-            RecentApps.record(ctx, pkg);
-        } catch (ActivityNotFoundException ignored) {
+            ctx.startActivity(open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                    | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED));
+            RecentApps.record(ctx, resolvedPkg);
+        } catch (ActivityNotFoundException | SecurityException ignored) {
         }
     }
 }

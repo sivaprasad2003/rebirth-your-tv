@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.content.ActivityNotFoundException;
 import android.content.ComponentName;
 import android.content.Intent;
+import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
@@ -358,6 +359,16 @@ final class AppLibraryDialog {
                 R.plurals.library_app_count, totalApps, totalApps), 13, 0xA6FFFFFF);
         count.setSingleLine(true);
         header.addView(count, new LinearLayout.LayoutParams(-2, -2));
+        if (activity.getResources().getBoolean(R.bool.touch_controls)) {
+            TextView closeBtn = text(activity.getString(R.string.touch_close), 13, 0xFFFFFFFF);
+            closeBtn.setBackgroundResource(R.drawable.pill_bg);
+            closeBtn.setFocusable(false);
+            closeBtn.setPadding(dp(14), dp(6), dp(14), dp(6));
+            LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(-2, -2);
+            cp.setMarginStart(dp(12));
+            closeBtn.setOnClickListener(v -> close());
+            header.addView(closeBtn, cp);
+        }
         panel.addView(header, new LinearLayout.LayoutParams(-1, dp(44)));
         instructions = text(hint(false), 13, 0xBBFFFFFF);
         instructions.setSingleLine(true);
@@ -537,10 +548,21 @@ final class AppLibraryDialog {
         });
         addAction(rows, R.string.action_uninstall, () -> {
             close();
+            if ((app.activityInfo.applicationInfo.flags & ApplicationInfo.FLAG_SYSTEM) != 0
+                    && (app.activityInfo.applicationInfo.flags & ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) == 0) {
+                Toast.makeText(activity, R.string.uninstall_system_app, Toast.LENGTH_LONG).show();
+                return;
+            }
+            Intent uninstall = new Intent(Intent.ACTION_DELETE, Uri.parse("package:" + pkg))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            if (activity.getPackageManager().resolveActivity(uninstall, 0) == null) {
+                Toast.makeText(activity, R.string.not_available, Toast.LENGTH_SHORT).show();
+                return;
+            }
             try {
-                activity.startActivity(new Intent(Intent.ACTION_DELETE, Uri.parse("package:" + pkg)));
+                activity.startActivity(uninstall);
             } catch (ActivityNotFoundException | SecurityException e) {
-                Toast.makeText(activity, activity.getString(R.string.cant_open, label(app)), Toast.LENGTH_SHORT).show();
+                Toast.makeText(activity, R.string.not_available, Toast.LENGTH_SHORT).show();
             }
         });
         int menuWidth = dp(220);

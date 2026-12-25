@@ -2,19 +2,21 @@ package com.gathin.tvhome;
 
 import android.accessibilityservice.AccessibilityService;
 import android.content.ActivityNotFoundException;
+import android.content.BroadcastReceiver;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.SharedPreferences;
+import android.os.UserManager;
 import android.view.KeyEvent;
 import android.view.accessibility.AccessibilityEvent;
+
 import java.util.Collections;
 import java.util.Map;
 
 /**
- * Maps the remote's Input button to the system input switcher, from any app. Remotes such as the Chromecast voice
- * remote send KEYCODE_TV for it, others (KTC and Kalley Realtek Google TV remotes) KEYCODE_TV_INPUT; on Google TV
- * the stock launcher handles both, so with the stock launcher disabled the button does nothing. Buttons listed in
- * input_key_keycodes (config.xml or a theme) open the input switcher the same way, and app_keys start an app (a
- * YouTube button that only the stock launcher answered). Every other key passes through untouched.
- * Opt-in: INPUT_KEY_SERVICE=1 build-and-install.sh (or -InputKeyService on Windows) enables it.
+ * Maps the remote's Input button to the system input switcher and app_keys (such as YouTube 190, Netflix 191,
+ * Prime 195) globally across apps, while passing unmatched keys (Volume, DPAD) through untouched.
  */
 public class InputKeyService extends AccessibilityService {
 
@@ -25,30 +27,74 @@ public class InputKeyService extends AccessibilityService {
     private Map<Integer, String> appScancodes = Collections.emptyMap();
     private Map<Integer, String> holdAppKeys = Collections.emptyMap();
     private Map<Integer, String> holdAppScancodes = Collections.emptyMap();
-    /** restore_key_services was on when the config was read: this helper is noted for ServiceRepair. */
     private boolean repairRecord;
+    private int recentTrigger;
 
-    private android.content.SharedPreferences.OnSharedPreferenceChangeListener prefsListener;
+    private BroadcastReceiver unlockReceiver;
+    private SharedPreferences prefs;
+    private SharedPreferences.OnSharedPreferenceChangeListener prefsListener;
 
     @Override
     protected void onServiceConnected() {
         super.onServiceConnected();
+        UserManager users = getSystemService(UserManager.class);
+        if (users == null || users.isUserUnlocked()) {
+            onUserUnlocked();
+            return;
+        }
+        unlockReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                stopWaitingForUnlock();
+                onUserUnlocked();
+            }
+        };
+        registerReceiver(unlockReceiver, new IntentFilter(Intent.ACTION_USER_UNLOCKED));
+        if (users.isUserUnlocked()) {
+            stopWaitingForUnlock();
+            onUserUnlocked();
+        }
+    }
+
+    private void onUserUnlocked() {
+        if (prefs == null) {
+            prefs = getSharedPreferences(Config.SETTINGS_NAME, MODE_PRIVATE);
+            prefsListener = (p, k) -> loadConfig();
+            prefs.registerOnSharedPreferenceChangeListener(prefsListener);
+        }
         loadConfig();
-        android.content.SharedPreferences prefs = getSharedPreferences(Config.SETTINGS_NAME, MODE_PRIVATE);
-        prefsListener = (p, k) -> loadConfig();
-        prefs.registerOnSharedPreferenceChangeListener(prefsListener);
+    }
+
+    private void stopWaitingForUnlock() {
+        if (unlockReceiver == null) return;
+        try {
+            unregisterReceiver(unlockReceiver);
+        } catch (IllegalArgumentException ignored) {
+        }
+        unlockReceiver = null;
+    }
+
+    @Override
+    public void onDestroy() {
+        stopWaitingForUnlock();
+        if (prefs != null && prefsListener != null) {
+            prefs.unregisterOnSharedPreferenceChangeListener(prefsListener);
+            prefsListener = null;
+        }
+        super.onDestroy();
     }
 
     private void loadConfig() {
         Config config = Config.load(this);
         repairRecord = config.restoreKeyServices;
         if (repairRecord) ServiceRepair.connected(this, getClass());
+        recentTrigger = config.recentAppsTrigger;
         inputKeycodes = config.inputKeycodes;
         appKeys = RemoteKeys.parseAppKeys(config.appKeys);
         appScancodes = RemoteKeys.parseAppScancodes(config.appKeys);
-        RemoteKeys.applyKeyFilter(this, config.keyFilter);
         holdAppKeys = RemoteKeys.parseHoldAppKeys(config.appKeys);
         holdAppScancodes = RemoteKeys.parseHoldAppScancodes(config.appKeys);
+        RemoteKeys.applyKeyFilter(this, config.keyFilter);
     }
 
     private boolean isInputKey(int keyCode) {
@@ -59,42 +105,20 @@ public class InputKeyService extends AccessibilityService {
 
     @Override
     protected boolean onKeyEvent(KeyEvent event) {
-        int recentTrigger = getSharedPreferences(Config.SETTINGS_NAME, MODE_PRIVATE)
-                .getInt("recent_apps_trigger", 0);
-        if (recentTrigger == 0 && (event.getKeyCode() == 192 || event.getKeyCode() == KeyEvent.KEYCODE_BUTTON_5)) {
-            if (event.getAction() == KeyEvent.ACTION_DOWN) {
-                Intent recents = new Intent(this, RecentsActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                try { startActivity(recents); } catch (Exception ignored) {}
+        int scan = event.getScanCode();
+        if (scan > 0 && (!appScancodes.isEmpty() || !holdAppScancodes.isEmpty())) {
+            if (RemoteKeys.handle(this, event, appScancodes.get(scan), holdAppScancodes.get(scan))) {
+                return true;
             }
-            return true;
         }
-        if (recentTrigger == 2 && (event.getKeyCode() == KeyEvent.KEYCODE_TV || event.getKeyCode() == 170)) {
-            if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) {
-                Intent recents = new Intent(this, RecentsActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                try { startActivity(recents); } catch (Exception ignored) {}
-            }
-            return true;
+        int code = event.getKeyCode();
+        if (code == KeyEvent.KEYCODE_VOLUME_UP || code == KeyEvent.KEYCODE_VOLUME_DOWN
+                || code == KeyEvent.KEYCODE_VOLUME_MUTE) {
+            return RemoteKeys.handle(this, event, appKeys.get(code), holdAppKeys.get(code));
         }
-        if (recentTrigger == 3 && event.getKeyCode() == KeyEvent.KEYCODE_MENU) {
-            if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) {
-                Intent recents = new Intent(this, RecentsActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                try { startActivity(recents); } catch (Exception ignored) {}
-            }
-            return true;
-        }
-        if (recentTrigger == 4 && event.getKeyCode() == KeyEvent.KEYCODE_GUIDE) {
-            if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) {
-                Intent recents = new Intent(this, RecentsActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                try { startActivity(recents); } catch (Exception ignored) {}
-            }
-            return true;
-        }
-        // A scancode entry is more specific than any keycode, so it goes first.
-        if (RemoteKeys.handle(this, event, appScancodes.get(event.getScanCode()),
-                holdAppScancodes.get(event.getScanCode()))) return true;
-        if (RemoteKeys.handle(this, event, appKeys.get(event.getKeyCode()),
-                holdAppKeys.get(event.getKeyCode()))) return true;
-        if (!isInputKey(event.getKeyCode())) return false;
+        if (RemoteKeys.handleRecentTrigger(this, event, recentTrigger)) return true;
+        if (RemoteKeys.handle(this, event, appKeys.get(code), holdAppKeys.get(code))) return true;
+        if (!isInputKey(code)) return false;
         if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) {
             try {
                 startActivity(new Intent(ACTION_VIEW_INPUTS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
